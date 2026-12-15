@@ -1,0 +1,11 @@
+{
+  "name": "newshive",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "NEWSHIVE — Five-Minute Daily News & GK Platform with Web Push Notifications",
+  "dependencies": {
+    "@netlify/blobs": "^8.1.0",
+    "web-push": "^3.6.7"
+  }
+}

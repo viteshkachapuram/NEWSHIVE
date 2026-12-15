@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="NEWSHIVE — The World. Without the Noise. Daily 5-minute news digest, simple explanations, general knowledge, and news quiz.">
+  <title>NEWSHIVE — The World. Without the Noise.</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="reading-progress-track" aria-hidden="true">
+    <div class="reading-progress-fill" id="readingProgressFill"></div>
+  </div>
+
+  <header class="site-header" role="banner">
+    <div class="container header-main">
+      <a href="#daily5" class="brand" id="brandHomeLink" aria-label="NEWSHIVE Daily 5 Home">
+        <span class="brand-mark" aria-hidden="true">N</span>
+        <span class="brand-text">
+          <span class="brand-name">NEWSHIVE</span>
+          <span class="brand-tagline">The World. Without the Noise.</span>
+        </span>
+      </a>
+
+      <nav class="primary-nav" aria-label="Primary sections">
+        <button type="button" class="nav-link is-active" data-view="daily5">Daily 5</button>
+        <button type="button" class="nav-link" data-view="wire">News Wire</button>
+        <button type="button" class="nav-link" data-view="category" data-category="india">India</button>
+        <button type="button" class="nav-link" data-view="category" data-category="world">World</button>
+        <button type="button" class="nav-link" data-view="category" data-category="science">Science</button>
+        <button type="button" class="nav-link" data-view="category" data-category="technology">Technology</button>
+        <button type="button" class="nav-link" data-view="category" data-category="health">Health</button>
+        <button type="button" class="nav-link" data-view="category" data-category="environment">Environment</button>
+        <button type="button" class="nav-link" data-view="category" data-category="education">Education</button>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" class="icon-btn" id="navSearchBtn" data-view="search" aria-label="Search articles">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <span class="icon-btn-label">Search</span>
+        </button>
+
+        <button type="button" class="icon-btn" id="navBookmarksBtn" data-view="bookmarks" aria-label="Saved items">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span class="icon-btn-label">Saved</span>
+          <span class="bookmark-count" id="bookmarkCountBadge">0</span>
+        </button>
+
+        <button type="button" class="icon-btn" id="navNotificationsBtn" aria-label="Notification settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+          </svg>
+          <span class="notify-dot" id="notifyActiveDot" style="display:none;" aria-hidden="true"></span>
+        </button>
+
+        <button type="button" class="icon-btn" id="themeToggleBtn" aria-label="Toggle color theme">
+          <svg id="themeIconSun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="5"></circle>
+            <line x1="12" y1="1" x2="12" y2="3"></line>
+            <line x1="12" y1="21" x2="12" y2="23"></line>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+            <line x1="1" y1="12" x2="3" y2="12"></line>
+            <line x1="21" y1="12" x2="23" y2="12"></line>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+          </svg>
+          <svg id="themeIconMoon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="edition-bar">
+      <div class="container edition-bar-inner">
+        <div class="category-rail" id="categoryRail" role="navigation" aria-label="All news categories"></div>
+        <div class="edition-date" id="editionDate"></div>
+      </div>
+    </div>
+  </header>
+
+  <section class="breaking-strip" id="breakingStrip" style="display:none;" aria-label="Breaking news">
+    <div class="container breaking-inner">
+      <span class="breaking-badge">
+        <span class="breaking-dot" aria-hidden="true"></span>
+        <span>Breaking</span>
+      </span>
+      <button type="button" class="breaking-headline" id="breakingHeadlineBtn"></button>
+      <span class="breaking-meta" id="breakingMeta"></span>
+    </div>
+  </section>
+
+  <!-- Read-Aloud Playback Bar -->
+  <section class="audio-bar" id="audioBar" style="display:none;" aria-label="Audio playback controls">
+    <div class="container audio-bar-inner">
+      <div class="audio-info">
+        <span class="audio-status-dot" id="audioStatusDot" aria-hidden="true"></span>
+        <span class="audio-status-text" id="audioStatusText">Ready to read aloud</span>
+      </div>
+      <div class="audio-controls">
+        <select id="audioVoiceSelect" class="filter-select audio-voice-select" aria-label="Select English voice"></select>
+        <button type="button" class="icon-btn" id="audioPauseResumeBtn" aria-label="Pause or resume reading">Pause</button>
+        <button type="button" class="icon-btn" id="audioStopBtn" aria-label="Stop reading">Stop</button>
+      </div>
+    </div>
+  </section>
+
+  <main id="appMain" class="container main-content" role="main"></main>
+
+  <footer class="site-footer" role="contentinfo">
+    <div class="container footer-inner">
+      <div>
+        <strong>NEWSHIVE</strong> — Stay Informed. Learn Something New. Every Day.
+      </div>
+      <div id="footerProviderStatus">Daily 5-Minute Edition</div>
+    </div>
+  </footer>
+
+  <!-- Article Reader Modal -->
+  <div class="reader-backdrop" id="readerBackdrop" role="dialog" aria-modal="true" aria-labelledby="readerHeadline" aria-hidden="true">
+    <div class="reader-dialog">
+      <div class="reader-topbar">
+        <span class="article-kicker" id="readerKicker">Dispatch</span>
+        <div class="reader-actions">
+          <button type="button" class="icon-btn" id="readerListenBtn" aria-label="Listen to article">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+            </svg>
+            <span>Listen</span>
+          </button>
+          <button type="button" class="icon-btn" id="readerBookmarkBtn" aria-label="Save bookmark">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+            </svg>
+            <span id="readerBookmarkLabel">Save</span>
+          </button>
+          <button type="button" class="icon-btn" id="readerShareBtn" aria-label="Share article">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="18" cy="5" r="3"></circle>
+              <circle cx="6" cy="12" r="3"></circle>
+              <circle cx="18" cy="19" r="3"></circle>
+              <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
+              <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
+            </svg>
+            <span>Share</span>
+          </button>
+          <button type="button" class="icon-btn" id="readerCloseBtn" aria-label="Close article reader">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <article class="reader-article" id="readerArticleBody"></article>
+    </div>
+  </div>
+
+  <!-- Notification Settings Modal -->
+  <div class="reader-backdrop" id="notifyBackdrop" role="dialog" aria-modal="true" aria-labelledby="notifyModalTitle" aria-hidden="true">
+    <div class="reader-dialog notify-dialog">
+      <div class="reader-topbar">
+        <span class="article-kicker">Push Notifications</span>
+        <button type="button" class="icon-btn" id="notifyCloseBtn" aria-label="Close notification settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="notify-body" id="notifyModalBody"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toastEl" role="status" aria-live="polite"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
