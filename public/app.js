@@ -1529,12 +1529,6 @@
       if (!targetId) return;
       BookmarkModule.toggleStory(targetId);
     });
-    document.getElementById('toolbarShareBtn').addEventListener('click', () => {
-      const targetId = state.activeStoryId || state.feed.articles[0]?.id;
-      if (!targetId) return;
-      const art = findArticleById(targetId);
-      if (art) shareArticle(art);
-    });
 
     // Audio & Reader Modal
     document.getElementById('audioPauseResumeBtn').addEventListener('click', () => SpeechModule.togglePauseResume());
@@ -1546,11 +1540,6 @@
       if (!state.activeReaderArticleId) return;
       BookmarkModule.toggleStory(state.activeReaderArticleId);
       syncReaderBookmarkButton();
-    });
-    document.getElementById('readerShareBtn').addEventListener('click', () => {
-      if (!state.activeReaderArticleId) return;
-      const art = findArticleById(state.activeReaderArticleId);
-      if (art) shareArticle(art);
     });
 
     window.addEventListener('popstate', () => {
@@ -1605,14 +1594,6 @@
       if (doSumTr) {
         e.stopPropagation();
         SummarizeModule.translateSummary(doSumTr.getAttribute('data-sum-translate'), doSumTr.getAttribute('data-sum-lang'));
-        return;
-      }
-
-      const shareShortBtn = e.target.closest('[data-share-short]');
-      if (shareShortBtn) {
-        e.stopPropagation();
-        const art = findArticleById(shareShortBtn.getAttribute('data-share-short'));
-        if (art) shareArticle(art);
         return;
       }
 
@@ -1818,7 +1799,6 @@
     html += `<button type="button" class="btn-secondary btn-sm" data-toggle-translate="${escapeAttr(article.id)}">${escapeHtml(t('btn_translate'))}</button>`;
     html += `<button type="button" class="btn-secondary btn-sm" data-summarize-id="${escapeAttr(article.id)}">${escapeHtml(t('btn_summarize'))}</button>`;
     html += `<button type="button" class="btn-secondary btn-sm${saved ? ' is-saved' : ''}" data-bookmark-id="${escapeAttr(article.id)}" aria-pressed="${saved ? 'true' : 'false'}"><span class="bookmark-btn-text">${saved ? escapeHtml(t('btn_saved')) : escapeHtml(t('btn_save'))}</span></button>`;
-    html += `<button type="button" class="btn-secondary btn-sm" data-share-short="${escapeAttr(article.id)}">Share</button>`;
     html += '</div>';
     html += `<button type="button" class="cat-pill" data-open-reader="${escapeAttr(article.id)}">Read in app</button>`;
     html += '</div>';
@@ -2011,16 +1991,6 @@
     const saved = BookmarkModule.isSaved(state.activeReaderArticleId);
     btn.classList.toggle('is-active', saved);
     label.textContent = saved ? t('btn_saved') : t('btn_save');
-  }
-
-  function shareArticle(article) {
-    if (navigator.share) {
-      navigator.share({ title: article.headline, text: article.publisher, url: article.url }).catch(() => {});
-      return;
-    }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(article.url).then(() => showToast('Article link copied')).catch(() => showToast(`Link: ${article.url}`));
-    }
   }
 
   /* ==========================================================================
