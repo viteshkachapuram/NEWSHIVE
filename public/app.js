@@ -366,26 +366,40 @@
         body: JSON.stringify({ texts, target, source })
       });
       const data = await res.json().catch(() => null);
+      console.info('[NEWSHIVE] translate response', { status: res.status, ok: Boolean(data?.ok), errorCode: data?.errorCode || null });
       if (!res.ok || !data?.ok) {
-        throw new Error(data?.error || 'Translation service unavailable.');
+        throw new Error(data?.error || `Translation failed (HTTP ${res.status}).`);
+      }
+      if (!Array.isArray(data.translations)) {
+        throw new Error('Invalid translation response format.');
       }
       return data.translations;
     },
     async translateArticle(articleId, targetLang) {
       const article = findArticleById(articleId);
-      if (!article) return;
+      if (!article) {
+        showToast('Article not found.');
+        return;
+      }
+
+      const syncUi = () => {
+        ShortFeedModule.rerenderCard(articleId);
+        if (state.activeReaderArticleId === articleId) {
+          renderReaderBody(findArticleById(articleId));
+        }
+      };
 
       if (targetLang === 'en') {
         state.activeLangByArticle[articleId] = 'en';
         state.translateError[articleId] = '';
-        ShortFeedModule.rerenderCard(articleId);
+        syncUi();
         return;
       }
 
       const key = `${articleId}_${targetLang}`;
       if (state.translationsByKey[key]) {
         state.activeLangByArticle[articleId] = targetLang;
-        ShortFeedModule.rerenderCard(articleId);
+        syncUi();
         return;
       }
 
@@ -393,28 +407,31 @@
       if (local) {
         state.translationsByKey[key] = local;
         state.activeLangByArticle[articleId] = targetLang;
-        ShortFeedModule.rerenderCard(articleId);
+        syncUi();
         return;
       }
 
       state.translateLoading[articleId] = true;
       state.translateError[articleId] = '';
-      ShortFeedModule.rerenderCard(articleId);
+      syncUi();
 
       try {
+        const bodySource = (article.description || article.content || '').slice(0, 900);
         const [trHeadline, trDesc] = await this.translateTexts(
-          [article.headline, article.description || ''],
+          [article.headline, bodySource],
           targetLang
         );
         const entry = { headline: trHeadline, description: trDesc };
         state.translationsByKey[key] = entry;
         this.setLocalCache(key, entry);
         state.activeLangByArticle[articleId] = targetLang;
+        console.info('[NEWSHIVE] translate rendered', { articleId, targetLang });
       } catch (err) {
         state.translateError[articleId] = err.message;
+        showToast(err.message);
       } finally {
         state.translateLoading[articleId] = false;
-        ShortFeedModule.rerenderCard(articleId);
+        syncUi();
       }
     }
   };
@@ -433,11 +450,21 @@
     },
     async summarizeArticle(articleId) {
       const article = findArticleById(articleId);
-      if (!article) return;
+      if (!article) {
+        showToast('Article not found.');
+        return;
+      }
+
+      const syncUi = () => {
+        ShortFeedModule.rerenderCard(articleId);
+        if (state.activeReaderArticleId === articleId) {
+          renderReaderBody(findArticleById(articleId));
+        }
+      };
 
       const key = `${articleId}_${state.kidsMode ? 'kids' : 'std'}`;
       if (state.summariesById[key]) {
-        ShortFeedModule.rerenderCard(articleId);
+        syncUi();
         return;
       }
 
@@ -445,14 +472,14 @@
       if (local) {
         state.summariesById[key] = local.summary || local;
         if (local.meta) state.summaryMetaById[key] = local.meta;
-        ShortFeedModule.rerenderCard(articleId);
+        syncUi();
         return;
       }
 
       if (state.summaryLoading[articleId]) return;
       state.summaryLoading[articleId] = true;
       state.summaryError[articleId] = null;
-      ShortFeedModule.rerenderCard(articleId);
+      syncUi();
 
       try {
         const res = await fetch(`${API_ENDPOINT}?action=summarize`, {
@@ -461,7 +488,7 @@
           body: JSON.stringify({
             id: article.id,
             headline: article.headline,
-            description: article.description,
+            description: article.description || article.content || '',
             publisher: article.publisher,
             publishedAt: article.publishedAt,
             category: article.category,
@@ -470,11 +497,22 @@
           })
         });
         const data = await res.json().catch(() => null);
-        if (!res.ok || !data?.ok) {
+        console.info('[NEWSHIVE] summarize response', {
+          status: res.status,
+          ok: Boolean(data?.ok),
+          providerUsed: data?.providerUsed || null,
+          errorCode: data?.errorCode || null
+        });
+
+        if (!res.ok || !data?.ok || !data?.summary) {
+          const msg = data?.errorCode === 'NO_AI_PROVIDER_CONFIGURED'
+            ? 'No AI provider keys configured on the server. You can still read the available news content.'
+            : 'Enhanced explanation is temporarily unavailable. You can still read the available news content.';
           state.summaryError[articleId] = {
-            message: 'Summary temporarily unavailable. You can still read the news story.',
-            retryable: data?.errorCode !== 'SOURCE_RESTRICTED'
+            message: msg,
+            retryable: data?.errorCode !== 'SOURCE_RESTRICTED' && data?.errorCode !== 'NO_AI_PROVIDER_CONFIGURED'
           };
+          showToast(msg);
           return;
         }
 
@@ -484,14 +522,16 @@
           fallbackTriggered: Boolean(data.fallbackTriggered)
         };
         this.setLocalCache(key, { summary: data.summary, meta: state.summaryMetaById[key] });
-      } catch {
+        console.info('[NEWSHIVE] summarize rendered', { articleId, provider: data.providerUsed });
+      } catch (err) {
         state.summaryError[articleId] = {
-          message: 'Summary temporarily unavailable. You can still read the news story.',
+          message: 'Enhanced explanation is temporarily unavailable. You can still read the available news content.',
           retryable: true
         };
+        showToast('Network error while generating summary.');
       } finally {
         state.summaryLoading[articleId] = false;
-        ShortFeedModule.rerenderCard(articleId);
+        syncUi();
       }
     },
     async translateSummary(articleId, targetLang) {
@@ -1471,23 +1511,29 @@
 
     // Fixed Bottom / Contextual Toolbar Actions
     document.getElementById('toolbarTranslateBtn').addEventListener('click', () => {
-      if (!state.activeStoryId) return;
-      state.translatePanelOpen[state.activeStoryId] = !state.translatePanelOpen[state.activeStoryId];
-      ShortFeedModule.rerenderCard(state.activeStoryId);
-      const card = document.querySelector(`.short-card[data-short-id="${state.activeStoryId}"]`);
+      const targetId = state.activeStoryId || state.feed.articles[0]?.id;
+      if (!targetId) { showToast('No active story selected.'); return; }
+      state.activeStoryId = targetId;
+      state.translatePanelOpen[targetId] = !state.translatePanelOpen[targetId];
+      ShortFeedModule.rerenderCard(targetId);
+      const card = document.querySelector(`.short-card[data-short-id="${targetId}"]`);
       if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
     document.getElementById('toolbarSummarizeBtn').addEventListener('click', () => {
-      if (!state.activeStoryId) return;
-      SummarizeModule.summarizeArticle(state.activeStoryId);
+      const targetId = state.activeStoryId || state.feed.articles[0]?.id;
+      if (!targetId) { showToast('No active story selected.'); return; }
+      state.activeStoryId = targetId;
+      SummarizeModule.summarizeArticle(targetId);
     });
     document.getElementById('toolbarBookmarkBtn').addEventListener('click', () => {
-      if (!state.activeStoryId) return;
-      BookmarkModule.toggleStory(state.activeStoryId);
+      const targetId = state.activeStoryId || state.feed.articles[0]?.id;
+      if (!targetId) return;
+      BookmarkModule.toggleStory(targetId);
     });
     document.getElementById('toolbarShareBtn').addEventListener('click', () => {
-      if (!state.activeStoryId) return;
-      const art = findArticleById(state.activeStoryId);
+      const targetId = state.activeStoryId || state.feed.articles[0]?.id;
+      if (!targetId) return;
+      const art = findArticleById(targetId);
       if (art) shareArticle(art);
     });
 
@@ -1495,22 +1541,23 @@
     document.getElementById('audioPauseResumeBtn').addEventListener('click', () => SpeechModule.togglePauseResume());
     document.getElementById('audioStopBtn').addEventListener('click', () => SpeechModule.stop());
     document.getElementById('audioVoiceSelect').addEventListener('change', (e) => { state.audio.selectedVoiceURI = e.target.value; });
-    document.getElementById('readerCloseBtn').addEventListener('click', closeReader);
-    document.getElementById('readerBackdrop').addEventListener('click', function (e) { if (e.target === this) closeReader(); });
+    document.getElementById('readerCloseBtn').addEventListener('click', () => closeReader(true));
+    document.getElementById('readerBackdrop').addEventListener('click', function (e) { if (e.target === this) closeReader(true); });
     document.getElementById('readerBookmarkBtn').addEventListener('click', () => {
       if (!state.activeReaderArticleId) return;
       BookmarkModule.toggleStory(state.activeReaderArticleId);
       syncReaderBookmarkButton();
     });
-    document.getElementById('readerListenBtn').addEventListener('click', () => {
-      if (!state.activeReaderArticleId) return;
-      const art = findArticleById(state.activeReaderArticleId);
-      if (art) SpeechModule.speakQueue([{ label: art.headline.slice(0, 60), text: `${art.headline}. ${art.description || ''}` }]);
-    });
     document.getElementById('readerShareBtn').addEventListener('click', () => {
       if (!state.activeReaderArticleId) return;
       const art = findArticleById(state.activeReaderArticleId);
       if (art) shareArticle(art);
+    });
+
+    window.addEventListener('popstate', () => {
+      if (state.activeReaderArticleId) {
+        closeReader(false);
+      }
     });
 
     document.addEventListener('keydown', (e) => {
@@ -1562,13 +1609,11 @@
         return;
       }
 
-      const listenShortBtn = e.target.closest('[data-listen-short]');
-      if (listenShortBtn) {
+      const shareShortBtn = e.target.closest('[data-share-short]');
+      if (shareShortBtn) {
         e.stopPropagation();
-        const art = findArticleById(listenShortBtn.getAttribute('data-listen-short'));
-        if (art) {
-          SpeechModule.speakQueue([{ label: art.headline.slice(0, 55), text: `${art.headline}. ${art.description || ''}` }]);
-        }
+        const art = findArticleById(shareShortBtn.getAttribute('data-share-short'));
+        if (art) shareArticle(art);
         return;
       }
 
@@ -1710,7 +1755,7 @@
 
     let html = `<article class="short-card${isActive ? ' is-active-story' : ''}" data-short-id="${escapeAttr(article.id)}">`;
     if (safeImg) {
-      html += `<div class="short-card-media"><img src="${escapeAttr(safeImg)}" alt="${escapeAttr(displayHeadline)}" loading="lazy" onerror="this.parentElement.style.display='none'"></div>`;
+      html += `<div class="short-card-media" data-open-reader="${escapeAttr(article.id)}"><img src="${escapeAttr(safeImg)}" alt="${escapeAttr(displayHeadline)}" loading="lazy" onerror="this.parentElement.style.display='none'"></div>`;
     }
 
     html += '<div class="short-card-body">';
@@ -1720,7 +1765,7 @@
     if (tr) html += '<span class="translated-badge">Translated by Sarvam AI</span>';
     html += `</div><span class="reading-time-pill">${readMins} min read</span></div>`;
 
-    html += `<h2 class="short-headline">${escapeHtml(displayHeadline)}</h2>`;
+    html += `<h2 class="short-headline" data-open-reader="${escapeAttr(article.id)}" tabindex="0">${escapeHtml(displayHeadline)}</h2>`;
 
     if (state.kidsMode) {
       html += displayBody
@@ -1775,17 +1820,17 @@
     html += '<div class="short-source-row">';
     html += `<span><strong>${escapeHtml(article.publisher)}</strong> • ${escapeHtml(formatFullDate(article.publishedAt))}</span>`;
     if (safeUrl) {
-      html += `<a href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" class="section-action">${escapeHtml(t('btn_source'))}</a>`;
+      html += `<a href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" class="subtle-source-link">Original source: ${escapeHtml(article.publisher)}</a>`;
     }
     html += '</div>';
 
     html += '<div class="short-card-actions"><div class="short-action-group">';
     html += `<button type="button" class="btn-secondary btn-sm" data-toggle-translate="${escapeAttr(article.id)}">${escapeHtml(t('btn_translate'))}</button>`;
     html += `<button type="button" class="btn-secondary btn-sm" data-summarize-id="${escapeAttr(article.id)}">${escapeHtml(t('btn_summarize'))}</button>`;
-    html += `<button type="button" class="btn-secondary btn-sm" data-listen-short="${escapeAttr(article.id)}">Listen</button>`;
     html += `<button type="button" class="btn-secondary btn-sm${saved ? ' is-saved' : ''}" data-bookmark-id="${escapeAttr(article.id)}" aria-pressed="${saved ? 'true' : 'false'}"><span class="bookmark-btn-text">${saved ? escapeHtml(t('btn_saved')) : escapeHtml(t('btn_save'))}</span></button>`;
+    html += `<button type="button" class="btn-secondary btn-sm" data-share-short="${escapeAttr(article.id)}">Share</button>`;
     html += '</div>';
-    html += `<button type="button" class="cat-pill" data-open-reader="${escapeAttr(article.id)}">Reader</button>`;
+    html += `<button type="button" class="cat-pill" data-open-reader="${escapeAttr(article.id)}">Read in app</button>`;
     html += '</div>';
 
     html += '</div></article>';
@@ -1864,27 +1909,11 @@
     state.activeReaderArticleId = articleId;
     state.lastFocusedEl = triggerEl || document.activeElement;
 
-    document.getElementById('readerKicker').textContent = CATEGORY_LABELS[article.category] || article.category || 'Dispatch';
-    const body = document.getElementById('readerArticleBody');
-    const safeUrl = sanitizeHttpUrl(article.url);
-    const safeImg = sanitizeHttpUrl(article.imageUrl);
+    try {
+      history.pushState({ newshiveReader: articleId }, '', `#article=${encodeURIComponent(articleId)}`);
+    } catch {}
 
-    const metaParts = [`<span><strong>${escapeHtml(article.publisher)}</strong></span>`];
-    if (article.author) metaParts.push(`<span>By ${escapeHtml(article.author)}</span>`);
-    metaParts.push(`<span>${escapeHtml(formatFullDate(article.publishedAt))}</span>`);
-
-    let html = `<h1 class="reader-headline" id="readerHeadline">${escapeHtml(article.headline)}</h1><div class="reader-meta">${metaParts.join('')}</div>`;
-    if (safeImg) html += `<img class="reader-cover" src="${escapeAttr(safeImg)}" alt="${escapeAttr(article.headline)}" loading="lazy" onerror="this.style.display='none'">`;
-
-    const summaryText = article.description || article.explanation?.whatHappened || '';
-    html += summaryText
-      ? `<p class="reader-excerpt">${escapeHtml(summaryText)}</p>`
-      : '<p class="reader-excerpt">Full story summary is available directly from the original publisher.</p>';
-
-    html += `<div class="reader-source-box"><span class="reader-source-note">Read the complete reporting on ${escapeHtml(article.publisher)}</span>` +
-            (safeUrl ? `<a href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" class="btn-primary">Read full article</a>` : '') + '</div>';
-
-    body.innerHTML = html;
+    renderReaderBody(article);
     syncReaderBookmarkButton();
 
     const backdrop = document.getElementById('readerBackdrop');
@@ -1894,12 +1923,94 @@
     document.getElementById('readerCloseBtn')?.focus();
   }
 
-  function closeReader() {
+  function renderReaderBody(article) {
+    if (!article) return;
+    document.getElementById('readerKicker').textContent = CATEGORY_LABELS[article.category] || article.category || 'Dispatch';
+    const body = document.getElementById('readerArticleBody');
+    const safeUrl = sanitizeHttpUrl(article.url);
+    const safeImg = sanitizeHttpUrl(article.imageUrl);
+
+    const activeLang = state.activeLangByArticle[article.id] || 'en';
+    const tr = activeLang !== 'en' ? state.translationsByKey[`${article.id}_${activeLang}`] : null;
+    const displayHeadline = tr?.headline || article.headline;
+
+    const metaParts = [`<span><strong>${escapeHtml(article.publisher)}</strong></span>`];
+    if (article.author) metaParts.push(`<span>By ${escapeHtml(article.author)}</span>`);
+    metaParts.push(`<span>${escapeHtml(formatFullDate(article.publishedAt))}</span>`);
+
+    let html = `<h1 class="reader-headline" id="readerHeadline">${escapeHtml(displayHeadline)}</h1>`;
+    html += `<div class="reader-meta">${metaParts.join('')}</div>`;
+    if (safeImg) {
+      html += `<img class="reader-cover" src="${escapeAttr(safeImg)}" alt="${escapeAttr(displayHeadline)}" loading="lazy" onerror="this.style.display='none'">`;
+    }
+
+    // In-app Translate & Summarize controls inside the reader
+    const isTrLoading = Boolean(state.translateLoading[article.id]);
+    const trErr = state.translateError[article.id];
+    const isSumLoading = Boolean(state.summaryLoading[article.id]);
+    html += '<div class="reader-inline-actions">';
+    html += `<button type="button" class="btn-secondary btn-sm${activeLang === 'te' ? ' is-active' : ''}" data-reader-tr="te"${isTrLoading ? ' disabled' : ''}>తెలుగు</button>`;
+    html += `<button type="button" class="btn-secondary btn-sm${activeLang === 'hi' ? ' is-active' : ''}" data-reader-tr="hi"${isTrLoading ? ' disabled' : ''}>हिन्दी</button>`;
+    if (activeLang !== 'en') {
+      html += `<button type="button" class="btn-secondary btn-sm" data-reader-tr="en">${escapeHtml(t('btn_original'))}</button>`;
+    }
+    html += `<button type="button" class="btn-secondary btn-sm" id="readerSummarizeBtn"${isSumLoading ? ' disabled' : ''}>${isSumLoading ? 'Summarizing...' : escapeHtml(t('btn_summarize'))}</button>`;
+    html += '</div>';
+    if (isTrLoading) {
+      html += '<p class="reading-time-pill" style="margin-bottom:12px;">Translating with Sarvam AI...</p>';
+    } else if (trErr) {
+      html += `<p style="font-size:0.875rem;color:var(--signal-error);margin-bottom:14px;">${escapeHtml(trErr)}</p>`;
+    }
+
+    if (article.content && !tr) {
+      html += '<span class="reader-content-tag">Full Licensed Report</span>';
+      html += `<div class="reader-full-body">${article.content.split(/\n+/).map((p) => `<p>${escapeHtml(p)}</p>`).join('')}</div>`;
+    } else {
+      const excerpt = tr?.description || article.description || article.explanation?.whatHappened || '';
+      html += `<span class="reader-content-tag">${tr ? 'Translated Excerpt (Sarvam AI)' : 'Publisher Excerpt'}</span>`;
+      html += excerpt
+        ? `<p class="reader-excerpt">${escapeHtml(excerpt)}</p>`
+        : '<p class="reader-excerpt">No extended excerpt was provided by the publisher for this dispatch.</p>';
+    }
+
+    const sumKey = `${article.id}_${state.kidsMode ? 'kids' : 'std'}`;
+    const summaryObj = state.summariesById[sumKey];
+    const sumErr = state.summaryError[article.id];
+    if (sumErr) {
+      html += `<div class="inline-panel" style="margin-bottom:24px;"><p class="explain-text" style="font-size:0.875rem;color:var(--ink-secondary);">${escapeHtml(sumErr.message)}</p></div>`;
+    } else if (summaryObj) {
+      const meta = state.summaryMetaById[sumKey];
+      html += `<div class="inline-panel" style="margin-bottom:24px;"><div class="inline-panel-header"><span>AI-Assisted Explanation${meta?.providerLabel ? ` • Powered by ${escapeHtml(meta.providerLabel)}` : ''}</span></div>` +
+              `<p class="explain-text" style="font-size:0.9375rem;"><strong>What happened:</strong> ${escapeHtml(summaryObj.whatHappened)}</p>` +
+              `<p class="explain-text" style="font-size:0.9375rem;"><strong>Why it matters:</strong> ${escapeHtml(summaryObj.whyItMatters)}</p>` +
+              (summaryObj.keyPoints?.length ? `<ul class="facts-list">${summaryObj.keyPoints.map((p) => `<li>${escapeHtml(p)}</li>`).join('')}</ul>` : '') +
+              `<p class="explain-text" style="font-size:0.875rem;color:var(--ink-secondary);"><strong>Remember:</strong> ${escapeHtml(summaryObj.remember)}</p></div>`;
+    }
+
+    html += '<div class="reader-source-box">';
+    html += `<span class="reader-source-note">Source attribution: <strong>${escapeHtml(article.publisher)}</strong></span>`;
+    if (safeUrl) {
+      html += `<a href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" class="subtle-source-link">Visit original publisher</a>`;
+    }
+    html += '</div>';
+
+    body.innerHTML = html;
+
+    body.querySelectorAll('[data-reader-tr]').forEach((btn) => {
+      btn.addEventListener('click', () => TranslateModule.translateArticle(article.id, btn.getAttribute('data-reader-tr')));
+    });
+    document.getElementById('readerSummarizeBtn')?.addEventListener('click', () => SummarizeModule.summarizeArticle(article.id));
+  }
+
+  function closeReader(updateHistory = false) {
     const backdrop = document.getElementById('readerBackdrop');
     backdrop.classList.remove('is-open');
     backdrop.setAttribute('aria-hidden', 'true');
     document.body.style.overflow = '';
     state.activeReaderArticleId = null;
+    if (updateHistory && window.location.hash.startsWith('#article=')) {
+      try { history.back(); } catch {}
+    }
     if (state.lastFocusedEl && typeof state.lastFocusedEl.focus === 'function') state.lastFocusedEl.focus();
   }
 

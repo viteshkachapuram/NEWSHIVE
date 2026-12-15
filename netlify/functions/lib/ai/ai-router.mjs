@@ -15,11 +15,15 @@ const PROVIDER_LABELS = {
   mistral: 'Mistral'
 };
 
+function sanitizeSecret(val) {
+  return String(val || '').trim().replace(/^['"]|['"]$/g, '').replace(/^Bearer\s+/i, '').trim();
+}
+
 export function getAiProvidersConfig() {
-  const openaiKey = (process.env.OPENAI_API_KEY || '').trim();
-  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
-  const groqKey = (process.env.GROQ_API_KEY || '').trim();
-  const mistralKey = (process.env.MISTRAL_API_KEY || '').trim();
+  const openaiKey = sanitizeSecret(process.env.OPENAI_API_KEY);
+  const geminiKey = sanitizeSecret(process.env.GEMINI_API_KEY);
+  const groqKey = sanitizeSecret(process.env.GROQ_API_KEY);
+  const mistralKey = sanitizeSecret(process.env.MISTRAL_API_KEY);
 
   return [
     {

@@ -5,7 +5,8 @@
 import { parseAiJson } from './ai-schema.mjs';
 
 export async function callGemini({ apiKey, model = 'gemini-2.5-flash', instructions, input, maxTokens, timeoutMs = 25000, fetchImpl = fetch }) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const cleanModel = String(model || 'gemini-2.5-flash').replace(/^models\//i, '').trim();
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   try {
     const res = await fetchImpl(endpoint, {

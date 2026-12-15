@@ -187,6 +187,7 @@ export default async function handler(req, context) {
   const url = new URL(req.url);
   const params = url.searchParams;
   const action = (params.get('action') || 'home').toLowerCase().trim();
+  console.log('[api] invoked', { method: req.method, action });
 
   if (!VALID_ACTIONS.has(action)) {
     return jsonResponse({ ok: false, errorCode: 'INVALID_ACTION', error: 'Invalid action parameter.' }, 400, { 'Cache-Control': 'no-store' });
@@ -304,7 +305,14 @@ export function getProviderConfig() {
   const currentsKey = (process.env.CURRENTS_API_KEY || '').trim();
   const newsapiKey = (process.env.NEWSAPI_API_KEY || '').trim();
   const openaiKey = (process.env.OPENAI_API_KEY || '').trim();
-  const sarvamKey = (process.env.SARVAM_API_KEY || '').trim();
+  const rawSarvam = process.env.SARVAM_API_KEY;
+  const sarvamKey = String(rawSarvam || '').trim().replace(/^['"]|['"]$/g, '');
+  console.log('[sarvam] env_check', {
+    envVar: 'SARVAM_API_KEY',
+    exists: rawSarvam !== undefined && rawSarvam !== '',
+    length: sarvamKey.length,
+    context: deployContext
+  });
   const openaiModel = (process.env.OPENAI_MODEL || CONFIG.DEFAULT_OPENAI_MODEL).trim();
 
   const deployContext = (process.env.CONTEXT || 'dev').toLowerCase();
@@ -410,6 +418,7 @@ async function callSarvamTranslateSingle(apiKey, input, sourceCode, targetCode, 
       });
 
       const data = await res.json().catch(() => null);
+      console.log('[sarvam] response', { status: res.status, hasTranslatedText: typeof data?.translated_text === 'string' });
 
       if (res.status === 403 || res.status === 401) {
         console.error('[sarvam] auth_failed', { status: res.status });
@@ -506,6 +515,11 @@ export async function handleTranslate(body, fetchImpl = fetch) {
 
   const cfg = getProviderConfig();
   if (!cfg.keys.sarvam) {
+    console.error('[sarvam] missing_api_key', {
+      envVar: 'SARVAM_API_KEY',
+      present: Boolean(process.env.SARVAM_API_KEY),
+      context: cfg.context
+    });
     return {
       ok: false,
       statusCode: 503,
@@ -598,7 +612,7 @@ export async function handleSummarize(body, fetchImpl = fetch) {
       id, headline, description, publisher, publishedAt, category, url, kidsMode
     });
 
-    const aiRes = await runWithAiFallback({
+    const result = await runWithAiFallback({
       instructions,
       input,
       schema: SUMMARY_JSON_SCHEMA,
@@ -612,31 +626,39 @@ export async function handleSummarize(body, fetchImpl = fetch) {
       }
     });
 
-    if (!aiRes.ok) {
+    console.log('[summarize] result', {
+      id,
+      ok: result.ok,
+      providerUsed: result.providerUsed || null,
+      errorCode: result.errorCode || null,
+      attempts: result.diagnostics?.attempts?.length || 0
+    });
+
+    if (!result.ok) {
       return {
         ok: false,
         statusCode: 503,
-        errorCode: aiRes.errorCode,
-        error: 'Summary temporarily unavailable. You can still read the news story.',
-        diagnostics: aiRes.diagnostics
+        errorCode: result.errorCode,
+        error: result.userMessage || 'Enhanced explanation is temporarily unavailable. You can still read the available news content.',
+        diagnostics: result.diagnostics
       };
     }
 
-    const result = {
+    const summaryPayload = {
       ok: true,
       id,
-      summary: aiRes.data,
+      summary: result.data,
       isAiSummary: true,
       kidsMode,
-      providerUsed: aiRes.providerUsed,
-      providerLabel: aiRes.providerLabel,
-      modelUsed: aiRes.modelUsed,
-      fallbackTriggered: aiRes.fallbackTriggered,
-      diagnostics: aiRes.diagnostics,
+      providerUsed: result.providerUsed,
+      providerLabel: result.providerLabel,
+      modelUsed: result.modelUsed,
+      fallbackTriggered: result.fallbackTriggered,
+      diagnostics: result.diagnostics,
       fromCache: false
     };
-    setCache(cacheKey, result, CONFIG.CACHE_TTL_SUMMARY_MS);
-    return result;
+    setCache(cacheKey, summaryPayload, CONFIG.CACHE_TTL_SUMMARY_MS);
+    return summaryPayload;
   })().finally(() => {
     inFlightSummaries.delete(cacheKey);
   });
