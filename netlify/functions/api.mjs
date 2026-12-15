@@ -2,10 +2,11 @@
  * NEWSHIVE — Unified Netlify Serverless API (/.netlify/functions/api)
  * Tagline: The World. Without the Noise.
  *
- * Providers (Priority: NewsData.io -> Currents API -> GDELT DOC 2.0 -> optional licensed NewsAPI.org):
+ * Providers (Priority: NewsData.io -> Currents API -> NewsCatcher -> GDELT DOC 2.0 -> optional licensed NewsAPI.org):
  * - NewsData.io V2: NEWSDATA_API_KEY
  * - Currents API: CURRENTS_API_KEY
- * - GDELT DOC 2.0: No API key required (article-discovery source)
+ * - NewsCatcher v3: NEWSCATCHER_API_KEY
+ * - GDELT DOC 2.0: No API key required (discovery fallback)
  * - NewsAPI.org: NEWSAPI_API_KEY + NEWSAPI_ENABLED=true (licensed production only)
  *
  * AI & Translation:
@@ -37,6 +38,7 @@ const CONFIG = {
   NEWSDATA_ENDPOINT: 'https://newsdata.io/api/2/news',
   CURRENTS_LATEST_ENDPOINT: 'https://api.currentsapi.services/v1/latest-news',
   CURRENTS_SEARCH_ENDPOINT: 'https://api.currentsapi.services/v1/search',
+  NEWSCATCHER_SEARCH_ENDPOINT: 'https://v3-api.newscatcherapi.com/api/search',
   GDELT_DOC_ENDPOINT: 'https://api.gdeltproject.org/api/v2/doc/doc',
   NEWSAPI_TOP_ENDPOINT: 'https://newsapi.org/v2/top-headlines',
   NEWSAPI_EVERYTHING_ENDPOINT: 'https://newsapi.org/v2/everything',
@@ -303,8 +305,10 @@ export default async function handler(req, context) {
 export function getProviderConfig() {
   const newsdataKey = (process.env.NEWSDATA_API_KEY || '').trim();
   const currentsKey = (process.env.CURRENTS_API_KEY || '').trim();
+  const newscatcherKey = (process.env.NEWSCATCHER_API_KEY || '').trim();
   const newsapiKey = (process.env.NEWSAPI_API_KEY || '').trim();
   const openaiKey = (process.env.OPENAI_API_KEY || '').trim();
+  const deployContext = (process.env.CONTEXT || 'dev').toLowerCase();
   const rawSarvam = process.env.SARVAM_API_KEY;
   const sarvamKey = String(rawSarvam || '').trim().replace(/^['"]|['"]$/g, '');
   console.log('[sarvam] env_check', {
@@ -314,10 +318,9 @@ export function getProviderConfig() {
     context: deployContext
   });
   const openaiModel = (process.env.OPENAI_MODEL || CONFIG.DEFAULT_OPENAI_MODEL).trim();
-
-  const deployContext = (process.env.CONTEXT || 'dev').toLowerCase();
   const newsdataEnabled = (process.env.NEWSDATA_ENABLED || 'true').toLowerCase() !== 'false';
   const currentsEnabled = (process.env.CURRENTS_ENABLED || 'true').toLowerCase() !== 'false';
+  const newscatcherEnabled = (process.env.NEWSCATCHER_ENABLED || 'true').toLowerCase() !== 'false';
   const gdeltEnabled = (process.env.GDELT_ENABLED || 'true').toLowerCase() !== 'false';
 
   const rawNewsApiEnabled = process.env.NEWSAPI_ENABLED;
@@ -325,13 +328,14 @@ export function getProviderConfig() {
     ? rawNewsApiEnabled.toLowerCase() === 'true'
     : false;
 
-  const rawPriority = (process.env.PROVIDER_PRIORITY || 'newsdata,currents,gdelt,newsapi').toLowerCase();
+  const rawPriority = (process.env.PROVIDER_PRIORITY || 'newsdata,currents,newscatcher,gdelt,newsapi').toLowerCase();
   const priority = rawPriority.split(',').map((p) => p.trim()).filter(Boolean);
 
   return {
     keys: {
       newsdata: newsdataKey,
       currents: currentsKey,
+      newscatcher: newscatcherKey,
       gdelt: 'public',
       newsapi: newsapiKey,
       openai: openaiKey,
@@ -340,13 +344,14 @@ export function getProviderConfig() {
     enabled: {
       newsdata: newsdataEnabled && Boolean(newsdataKey),
       currents: currentsEnabled && Boolean(currentsKey),
+      newscatcher: newscatcherEnabled && Boolean(newscatcherKey),
       gdelt: gdeltEnabled,
       newsapi: newsapiEnabled && Boolean(newsapiKey),
       openai: Boolean(openaiKey),
       translate: Boolean(sarvamKey)
     },
     openaiModel,
-    priority: priority.length > 0 ? priority : ['newsdata', 'currents', 'gdelt'],
+    priority: priority.length > 0 ? priority : ['newsdata', 'currents', 'newscatcher', 'gdelt'],
     context: deployContext
   };
 }
@@ -358,6 +363,7 @@ export function getEngineStatus() {
     providers: {
       newsdata: { configured: Boolean(cfg.keys.newsdata), enabled: cfg.enabled.newsdata },
       currents: { configured: Boolean(cfg.keys.currents), enabled: cfg.enabled.currents },
+      newscatcher: { configured: Boolean(cfg.keys.newscatcher), enabled: cfg.enabled.newscatcher },
       gdelt: { configured: true, enabled: cfg.enabled.gdelt },
       newsapi: { configured: Boolean(cfg.keys.newsapi), enabled: cfg.enabled.newsapi },
       openai: { configured: Boolean(cfg.keys.openai), model: cfg.openaiModel },
@@ -861,6 +867,8 @@ async function fetchDigestCandidates(newsdataCustom, fallbackOptions, fetchImpl)
       res = await fetchFromNewsDataRaw(cfg.keys.newsdata, newsdataCustom, fetchImpl);
     } else if (provider === 'currents') {
       res = await fetchFromCurrents(cfg.keys.currents, fallbackOptions, fetchImpl);
+    } else if (provider === 'newscatcher') {
+      res = await fetchFromNewsCatcher(cfg.keys.newscatcher, fallbackOptions, fetchImpl);
     } else if (provider === 'gdelt') {
       res = await fetchFromGdelt(fallbackOptions, fetchImpl);
     } else if (provider === 'newsapi') {
@@ -1106,6 +1114,8 @@ export async function fetchWithFallback(options, fetchImpl = fetch) {
       response = await fetchFromNewsData(cfg.keys.newsdata, options, fetchImpl);
     } else if (provider === 'currents') {
       response = await fetchFromCurrents(cfg.keys.currents, options, fetchImpl);
+    } else if (provider === 'newscatcher') {
+      response = await fetchFromNewsCatcher(cfg.keys.newscatcher, options, fetchImpl);
     } else if (provider === 'gdelt') {
       response = await fetchFromGdelt(options, fetchImpl);
     } else if (provider === 'newsapi') {
@@ -1412,10 +1422,109 @@ function normalizeCurrentsArticle(item, requestedCategory) {
 }
 
 /* ==========================================================================
-   PROVIDER 3: GDELT DOC 2.0 API (No API key required; article-discovery source)
+   PROVIDER 3: NEWSCATCHER NEWS API V3 (x-api-token, 1 req/sec, 10k/30d free)
    ========================================================================== */
 
+export async function fetchFromNewsCatcher(apiKey, options, fetchImpl = fetch) {
+  const catConfig = options.category && CATEGORY_MAP[options.category]
+    ? CATEGORY_MAP[options.category].gdelt
+    : null;
+
+  const q = options.query || catConfig?.query || (options.category === 'india' ? 'India' : 'world OR science OR technology');
+  const pageNum = parseInt(options.page, 10);
+
+  const body = {
+    q,
+    lang: options.language || 'en',
+    page_size: 10,
+    page: (!Number.isNaN(pageNum) && pageNum > 0) ? pageNum : 1
+  };
+  if (options.country || options.category === 'india') {
+    body.countries = (options.country || 'IN').toUpperCase();
+  }
+
+  try {
+    const res = await fetchImpl(CONFIG.NEWSCATCHER_SEARCH_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-token': apiKey
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(CONFIG.REQUEST_TIMEOUT_MS)
+    });
+
+    const data = await res.json().catch(() => null);
+
+    if (res.status === 401 || res.status === 403) {
+      console.error('[newscatcher] auth_failed', { status: res.status });
+      return { ok: false, statusCode: res.status, errorCode: 'INVALID_API_KEY', error: 'NewsCatcher API key is invalid or unauthorized.' };
+    }
+    if (res.status === 429) {
+      console.error('[newscatcher] rate_or_quota', { status: res.status });
+      return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'NewsCatcher rate limit (1 req/s) or credit limit reached.' };
+    }
+    if (!res.ok || !data || !Array.isArray(data.articles)) {
+      return { ok: false, statusCode: res.status || 502, errorCode: 'PROVIDER_UNAVAILABLE', error: data?.message || `NewsCatcher HTTP ${res.status} error.` };
+    }
+
+    const articles = data.articles.map((item) => normalizeNewsCatcherArticle(item, options.category)).filter(Boolean);
+    const totalPages = data.total_pages || 1;
+    const nextPage = body.page < totalPages ? String(body.page + 1) : null;
+
+    return {
+      ok: true,
+      httpStatus: res.status,
+      articles,
+      nextPage,
+      totalResults: data.total_hits ?? articles.length
+    };
+  } catch (err) {
+    const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+    console.error('[newscatcher] network_failure', { message: err.message });
+    return {
+      ok: false,
+      statusCode: 504,
+      errorCode: 'NETWORK_FAILURE',
+      error: isTimeout ? 'NewsCatcher request timed out.' : `NewsCatcher request failed: ${err.message}`
+    };
+  }
+}
+
+function normalizeNewsCatcherArticle(item, requestedCategory) {
+  if (!item || !item.title || !item.link) return null;
+  const domain = cleanText(item.domain_url || item.clean_url || extractDomain(item.link));
+  return {
+    id: buildArticleId('newscatcher', item.id || item.link),
+    headline: cleanText(item.title),
+    description: cleanText(item.summary || item.excerpt || ''),
+    content: '', // Free plan provides metadata, summaries & snippets only
+    imageUrl: validateImageUrl(item.media),
+    publisher: cleanText(item.name_source || domain || 'NewsCatcher Source'),
+    publisherDomain: domain,
+    author: cleanText(item.author || ''),
+    publishedAt: parseDateToIso(item.published_date),
+    url: item.link,
+    language: item.language || 'en',
+    country: cleanText(item.country || ''),
+    category: requestedCategory || (item.topic ? String(item.topic).toLowerCase() : 'world'),
+    provider: 'newscatcher',
+    sourceId: domain,
+    aiEligible: false // Respect NewsCatcher free-plan licensing terms
+  };
+}
+
+/* ==========================================================================
+   PROVIDER 4: GDELT DOC 2.0 API (No API key required; article-discovery source)
+   ========================================================================== */
+
+let gdeltCooldownUntil = 0;
+
 export async function fetchFromGdelt(options, fetchImpl = fetch) {
+  if (Date.now() < gdeltCooldownUntil) {
+    return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'GDELT cooldown active after rate limit.' };
+  }
+
   const catConfig = options.category && CATEGORY_MAP[options.category]
     ? CATEGORY_MAP[options.category].gdelt
     : null;
@@ -1428,7 +1537,7 @@ export async function fetchFromGdelt(options, fetchImpl = fetch) {
 
   const query = new URLSearchParams({
     query: qTerms.join(' '),
-    mode: 'ArticleList',
+    mode: 'ArtList',
     format: 'json',
     sort: 'DateDesc',
     timespan: '72h',
@@ -1437,42 +1546,56 @@ export async function fetchFromGdelt(options, fetchImpl = fetch) {
 
   const url = `${CONFIG.GDELT_DOC_ENDPOINT}?${query.toString()}`;
 
-  try {
-    const res = await fetchImpl(url, {
-      method: 'GET',
-      signal: AbortSignal.timeout(CONFIG.REQUEST_TIMEOUT_MS)
-    });
+  // Controlled exponential backoff: max 1 retry (500ms) for timeout / 5xx; never retry 429
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(CONFIG.REQUEST_TIMEOUT_MS)
+      });
 
-    if (res.status === 429) {
-      return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'GDELT rate limit reached.' };
-    }
-    if (!res.ok) {
-      return { ok: false, statusCode: res.status, errorCode: 'PROVIDER_UNAVAILABLE', error: `GDELT HTTP ${res.status} error.` };
-    }
+      if (res.status === 429) {
+        gdeltCooldownUntil = Date.now() + 60 * 1000;
+        console.error('[gdelt] rate_limited_cooldown', { cooldownSeconds: 60 });
+        return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'GDELT rate limit reached.' };
+      }
+      if (res.status >= 500 && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      if (!res.ok) {
+        return { ok: false, statusCode: res.status, errorCode: 'PROVIDER_UNAVAILABLE', error: `GDELT HTTP ${res.status} error.` };
+      }
 
-    const data = await res.json().catch(() => null);
-    if (!data || !Array.isArray(data.articles)) {
-      return { ok: false, statusCode: res.status, errorCode: 'MALFORMED_RESPONSE', error: 'Malformed response from GDELT DOC 2.0.' };
-    }
+      const data = await res.json().catch(() => null);
+      if (!data || !Array.isArray(data.articles)) {
+        return { ok: false, statusCode: res.status, errorCode: 'MALFORMED_RESPONSE', error: 'Malformed response from GDELT DOC 2.0.' };
+      }
 
-    const articles = data.articles.map((item) => normalizeGdeltArticle(item, options.category)).filter(Boolean);
-    return {
-      ok: true,
-      httpStatus: res.status,
-      articles,
-      nextPage: null,
-      totalResults: articles.length
-    };
-  } catch (err) {
-    const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
-    console.error('[gdelt] network_failure', { message: err.message });
-    return {
-      ok: false,
-      statusCode: 504,
-      errorCode: 'NETWORK_FAILURE',
-      error: isTimeout ? 'GDELT request timed out.' : `GDELT request failed: ${err.message}`
-    };
+      const articles = data.articles.map((item) => normalizeGdeltArticle(item, options.category)).filter(Boolean);
+      return {
+        ok: true,
+        httpStatus: res.status,
+        articles,
+        nextPage: null,
+        totalResults: articles.length
+      };
+    } catch (err) {
+      const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      console.error('[gdelt] network_failure', { message: err.message });
+      return {
+        ok: false,
+        statusCode: 504,
+        errorCode: 'NETWORK_FAILURE',
+        error: isTimeout ? 'GDELT request timed out.' : `GDELT request failed: ${err.message}`
+      };
+    }
   }
+  return { ok: false, statusCode: 502, errorCode: 'PROVIDER_UNAVAILABLE', error: 'GDELT request failed.' };
 }
 
 function normalizeGdeltArticle(item, requestedCategory) {
@@ -1482,8 +1605,10 @@ function normalizeGdeltArticle(item, requestedCategory) {
     id: buildArticleId('gdelt', item.url),
     headline: cleanText(item.title),
     description: '', // GDELT is an article-discovery source, not full article content
+    content: '',
     imageUrl: validateImageUrl(item.socialimage),
     publisher: domain || 'Global Source',
+    publisherDomain: domain,
     author: '',
     publishedAt: parseGdeltDate(item.seendate),
     url: item.url,
@@ -1736,4 +1861,5 @@ export function __clearCachesForTest() {
   inFlightSummaries.clear();
   inFlightTranslations.clear();
   lastDigestRefreshByKey.clear();
+  gdeltCooldownUntil = 0;
 }

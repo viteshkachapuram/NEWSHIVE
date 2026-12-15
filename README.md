@@ -42,6 +42,7 @@ Add these environment variables in **Netlify Dashboard â†’ Site configuration â†
 | ------------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `NEWSDATA_API_KEY` | Yes                  | Your NewsData.io V2 API key (primary provider)                                                                            |
 | `CURRENTS_API_KEY` | Optional             | Your Currents API key (secondary international provider, 250 req/day free tier)                                           |
+| `NEWSCATCHER_API_KEY` | Optional          | Your NewsCatcher v3 API key (`x-api-token`, 10,000 credits/30 days free tier, 1 req/sec)                                  |
 | `SARVAM_API_KEY` | Optional (for te/hi) | Sarvam AI Text Translation key (`mayura:v1`, `modern-colloquial`) for English, Telugu (`te`), and Hindi (`hi`) |
 | `OPENAI_API_KEY`   | Optional (Primary AI) | OpenAI Responses API key for Daily 5, GK, Quiz & Summarize                                                               |
 | `OPENAI_MODEL`     | Optional             | Defaults to `gpt-4o-mini`                                                                                                 |

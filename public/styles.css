@@ -1821,8 +1821,19 @@ a {
    ========================================================================== */
 
 @media (max-width: 1024px) {
+  .header-main {
+    flex-wrap: wrap;
+    height: auto;
+    padding-top: 10px;
+    padding-bottom: 10px;
+    gap: 10px;
+  }
+
   .primary-nav {
-    display: none;
+    order: 3;
+    width: 100%;
+    border-top: 1px solid var(--border-hairline);
+    padding-top: 8px;
   }
 
   .hero-grid,

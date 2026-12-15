@@ -189,7 +189,6 @@
     loadRecentSearches();
     SpeechModule.init();
     renderCategoryRail();
-    renderEditionDate();
     BookmarkModule.updateBadge();
     PushModule.init();
     bindGlobalEvents();
@@ -228,11 +227,7 @@
   }
 
   function renderCategoryRail() {
-    const rail = document.getElementById('categoryRail');
-    if (!rail) return;
-    rail.innerHTML = ALL_CATEGORIES.map((cat) =>
-      `<button type="button" class="cat-pill" data-rail-slug="${escapeAttr(cat.slug)}">${escapeHtml(cat.label)}</button>`
-    ).join('');
+    // Category selection is now inside the Latest feed header filter (#feedCategorySelect)
   }
 
   function updateReadingProgress() {
@@ -878,7 +873,14 @@
                 '<button type="button" class="btn-secondary btn-sm" id="exitKidsBtn">Switch to Standard</button></div>';
       }
 
-      html += `<div class="section-header"><h1 class="section-title">${escapeHtml(label)}</h1>` +
+      html += `<div class="section-header"><div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">` +
+              `<h1 class="section-title">${escapeHtml(label)}</h1>` +
+              `<select id="feedCategorySelect" class="filter-select" aria-label="Filter by category">` +
+              `<option value="latest"${state.category === 'latest' ? ' selected' : ''}>All Categories</option>` +
+              ALL_CATEGORIES.filter((c) => !['wire', 'daily5', 'gk'].includes(c.slug))
+                .map((c) => `<option value="${escapeAttr(c.slug)}"${state.category === c.slug ? ' selected' : ''}>${escapeHtml(c.label)}</option>`)
+                .join('') +
+              `</select></div>` +
               `<span style="font-size:0.8125rem;color:var(--ink-muted);">${articles.length} stories</span></div>`;
 
       if (articles.length === 0) {
@@ -892,6 +894,12 @@
       }
       html += '</div>';
       main.innerHTML = html;
+
+      document.getElementById('feedCategorySelect')?.addEventListener('change', (e) => {
+        const slug = e.target.value;
+        if (slug === 'latest') navigateTo('wire', 'latest');
+        else navigateTo('category', slug);
+      });
 
       this.setupObservers();
       updateToolbarState();
@@ -1483,15 +1491,6 @@
       navigateTo(view, cat || (view === 'wire' ? 'latest' : view));
     });
 
-    document.getElementById('categoryRail').addEventListener('click', (e) => {
-      const pill = e.target.closest('[data-rail-slug]');
-      if (!pill) return;
-      const slug = pill.getAttribute('data-rail-slug');
-      if (slug === 'daily5' || slug === 'gk') navigateTo(slug);
-      else if (slug === 'wire') navigateTo('wire', 'latest');
-      else navigateTo('category', slug);
-    });
-
     document.getElementById('langSelect').addEventListener('change', (e) => LanguageModule.setLanguage(e.target.value));
     document.getElementById('headerSearchForm')?.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -1692,16 +1691,7 @@
   function updateActiveNavIndicators() {
     document.querySelectorAll('.primary-nav .nav-link').forEach((el) => {
       const v = el.getAttribute('data-view');
-      const c = el.getAttribute('data-category');
-      const active = (state.view === v && v !== 'category') ||
-                     (state.view === 'category' && c === state.category);
-      el.classList.toggle('is-active', active);
-    });
-
-    document.querySelectorAll('.category-rail .cat-pill').forEach((el) => {
-      const slug = el.getAttribute('data-rail-slug');
-      const active = (state.view === slug) ||
-                     (state.view === 'category' && slug === state.category);
+      const active = (state.view === v) || (state.view === 'category' && v === 'wire');
       el.classList.toggle('is-active', active);
     });
 
@@ -2137,7 +2127,13 @@
   function updateFooterProvider(provider, fallbackTriggered, digestDate) {
     const el = document.getElementById('footerProviderStatus');
     if (!el) return;
-    const names = { newsdata: 'NewsData.io V2', currents: 'Currents API', gdelt: 'GDELT DOC 2.0', newsapi: 'NewsAPI.org' };
+    const names = {
+      newsdata: 'NewsData.io V2',
+      currents: 'Currents API',
+      newscatcher: 'NewsCatcher v3',
+      gdelt: 'GDELT DOC 2.0',
+      newsapi: 'NewsAPI.org'
+    };
     const label = names[provider] || 'Multilingual Editorial Wire';
     el.textContent = `${digestDate ? `${digestDate} • ` : ''}Source wire: ${label}${fallbackTriggered ? ' (fallback active)' : ''}`;
   }

@@ -29,10 +29,6 @@
         <button type="button" class="nav-link is-active" data-view="wire" data-i18n="nav_latest">Latest</button>
         <button type="button" class="nav-link" data-view="daily5" data-i18n="nav_daily5">Daily 5</button>
         <button type="button" class="nav-link" data-view="gk" data-i18n="nav_gk">Knowledge Corner</button>
-        <button type="button" class="nav-link" data-view="category" data-category="india" data-i18n="cat_india">India</button>
-        <button type="button" class="nav-link" data-view="category" data-category="world" data-i18n="cat_world">World</button>
-        <button type="button" class="nav-link" data-view="category" data-category="science" data-i18n="cat_science">Science</button>
-        <button type="button" class="nav-link" data-view="category" data-category="technology" data-i18n="cat_technology">Technology</button>
       </nav>
 
       <div class="header-actions">
@@ -46,19 +42,17 @@
           <option value="hi">हिन्दी</option>
         </select>
 
-        <button type="button" class="icon-btn" id="navSearchBtn" data-view="search" aria-label="Search articles">
+        <button type="button" class="icon-btn mobile-search-btn" id="navSearchBtn" data-view="search" aria-label="Search articles">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
-          <span class="icon-btn-label" data-i18n="nav_search">Search</span>
         </button>
 
         <button type="button" class="icon-btn" id="navBookmarksBtn" data-view="bookmarks" aria-label="Saved bookmarks">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
           </svg>
-          <span class="icon-btn-label" data-i18n="nav_saved">Saved</span>
           <span class="bookmark-count" id="bookmarkCountBadge">0</span>
         </button>
 
@@ -91,13 +85,6 @@
           </svg>
           <span class="notify-dot" id="notifyActiveDot" style="display:none;" aria-hidden="true"></span>
         </button>
-      </div>
-    </div>
-
-    <div class="edition-bar">
-      <div class="container edition-bar-inner">
-        <div class="category-rail" id="categoryRail" role="navigation" aria-label="All news categories"></div>
-        <div class="edition-date" id="editionDate"></div>
       </div>
     </div>
   </header>
