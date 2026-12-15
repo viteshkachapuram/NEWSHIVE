@@ -130,8 +130,9 @@
     translateError: {},     // articleId -> string
     activeLangByArticle: {},// articleId -> 'en' | 'te' | 'hi'
     summariesById: {},      // `${articleId}_${kids}` -> summaryObj
+    summaryMetaById: {},    // `${articleId}_${kids}` -> { providerLabel, fallbackTriggered }
     summaryLoading: {},     // articleId -> boolean
-    summaryError: {},       // articleId -> string
+    summaryError: {},       // articleId -> { message, retryable } | null
     summaryTransByKey: {},  // `${articleId}_${lang}` -> translated summaryObj
     digest: null,
     digestViewLang: 'en',
@@ -358,11 +359,11 @@
     setLocalCache(key, val) {
       try { localStorage.setItem(STORAGE_KEYS.TRANSLATE_PREFIX + key, JSON.stringify(val)); } catch {}
     },
-    async translateTexts(texts, target) {
+    async translateTexts(texts, target, source = 'en') {
       const res = await fetch(`${API_ENDPOINT}?action=translate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ texts, target, source: 'en' })
+        body: JSON.stringify({ texts, target, source })
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.ok) {
@@ -442,14 +443,15 @@
 
       const local = this.getLocalCache(key);
       if (local) {
-        state.summariesById[key] = local;
+        state.summariesById[key] = local.summary || local;
+        if (local.meta) state.summaryMetaById[key] = local.meta;
         ShortFeedModule.rerenderCard(articleId);
         return;
       }
 
       if (state.summaryLoading[articleId]) return;
       state.summaryLoading[articleId] = true;
-      state.summaryError[articleId] = '';
+      state.summaryError[articleId] = null;
       ShortFeedModule.rerenderCard(articleId);
 
       try {
@@ -469,13 +471,24 @@
         });
         const data = await res.json().catch(() => null);
         if (!res.ok || !data?.ok) {
-          throw new Error(data?.error || 'Could not generate AI summary.');
+          state.summaryError[articleId] = {
+            message: 'Summary temporarily unavailable. You can still read the news story.',
+            retryable: data?.errorCode !== 'SOURCE_RESTRICTED'
+          };
+          return;
         }
 
         state.summariesById[key] = data.summary;
-        this.setLocalCache(key, data.summary);
-      } catch (err) {
-        state.summaryError[articleId] = err.message;
+        state.summaryMetaById[key] = {
+          providerLabel: data.providerLabel || 'AI',
+          fallbackTriggered: Boolean(data.fallbackTriggered)
+        };
+        this.setLocalCache(key, { summary: data.summary, meta: state.summaryMetaById[key] });
+      } catch {
+        state.summaryError[articleId] = {
+          message: 'Summary temporarily unavailable. You can still read the news story.',
+          retryable: true
+        };
       } finally {
         state.summaryLoading[articleId] = false;
         ShortFeedModule.rerenderCard(articleId);
@@ -1091,7 +1104,7 @@
         html += `<span class="meta-pill">Stories: <strong>${(digest.stories || []).length}</strong></span>`;
       }
       if (digest.translatedTo && digest.translatedTo !== 'en') {
-        html += '<span class="meta-pill">Translated by Google</span>';
+        html += '<span class="meta-pill">Translated by Sarvam AI</span>';
       }
       html += '</div></div></div>';
 
@@ -1440,6 +1453,14 @@
     });
 
     document.getElementById('langSelect').addEventListener('change', (e) => LanguageModule.setLanguage(e.target.value));
+    document.getElementById('headerSearchForm')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = document.getElementById('headerSearchInput')?.value?.trim();
+      if (!q) { navigateTo('search'); return; }
+      state.search.query = q;
+      navigateTo('search');
+      SearchModule.execute('', false);
+    });
     document.getElementById('kidsModeToggleBtn').addEventListener('click', () => KidsModeModule.toggle());
     document.getElementById('navSearchBtn').addEventListener('click', () => navigateTo('search'));
     document.getElementById('navBookmarksBtn').addEventListener('click', () => navigateTo('bookmarks'));
@@ -1538,6 +1559,16 @@
       if (doSumTr) {
         e.stopPropagation();
         SummarizeModule.translateSummary(doSumTr.getAttribute('data-sum-translate'), doSumTr.getAttribute('data-sum-lang'));
+        return;
+      }
+
+      const listenShortBtn = e.target.closest('[data-listen-short]');
+      if (listenShortBtn) {
+        e.stopPropagation();
+        const art = findArticleById(listenShortBtn.getAttribute('data-listen-short'));
+        if (art) {
+          SpeechModule.speakQueue([{ label: art.headline.slice(0, 55), text: `${art.headline}. ${art.description || ''}` }]);
+        }
         return;
       }
 
@@ -1659,12 +1690,13 @@
     const tr = activeLang !== 'en' ? state.translationsByKey[`${article.id}_${activeLang}`] : null;
 
     const displayHeadline = tr?.headline || article.headline;
-    const rawDesc = tr?.description || article.description || '';
-    const shortDesc = trimWords(rawDesc, 68);
-    const readMins = estimateReadMinutes(`${displayHeadline} ${shortDesc}`);
+    const rawBody = tr?.description || article.content || article.description || '';
+    const displayBody = article.content && !tr ? rawBody : trimWords(rawBody, 85);
+    const readMins = estimateReadMinutes(`${displayHeadline} ${displayBody}`);
 
     const sumKey = `${article.id}_${state.kidsMode ? 'kids' : 'std'}`;
     const summaryObj = state.summariesById[sumKey];
+    const summaryMeta = state.summaryMetaById[sumKey];
     const sumTr = state.summaryTransByKey[article.id];
     const activeSummary = sumTr ? sumTr.summary : summaryObj;
 
@@ -1685,18 +1717,18 @@
     html += '<div class="short-card-top"><div class="short-card-meta-badges">';
     html += `<span class="article-kicker">${escapeHtml(CATEGORY_LABELS[article.category] || article.category || 'News')}</span>`;
     if (state.kidsMode) html += '<span class="positive-badge">Kids Friendly</span>';
-    if (tr) html += '<span class="translated-badge">Translated by Google</span>';
+    if (tr) html += '<span class="translated-badge">Translated by Sarvam AI</span>';
     html += `</div><span class="reading-time-pill">${readMins} min read</span></div>`;
 
     html += `<h2 class="short-headline">${escapeHtml(displayHeadline)}</h2>`;
 
     if (state.kidsMode) {
-      html += shortDesc
-        ? `<p class="short-summary-text">${escapeHtml(shortDesc)}</p>`
+      html += displayBody
+        ? `<p class="short-summary-text">${escapeHtml(displayBody)}</p>`
         : '<p class="short-summary-text">Click Summarize for a simple student-friendly explanation of this story.</p>';
       html += `<div class="key-term-callout"><strong>Why is this interesting?</strong> Tap <em>Summarize</em> for key facts and takeaways.</div>`;
-    } else if (shortDesc) {
-      html += `<p class="short-summary-text">${escapeHtml(shortDesc)}</p>`;
+    } else if (displayBody) {
+      html += `<p class="short-summary-text">${escapeHtml(displayBody)}</p>`;
     } else {
       html += '<p class="short-summary-text">Full story details are available at the original publisher link below.</p>';
     }
@@ -1704,7 +1736,7 @@
     // Inline Translate Panel
     if (isTrOpen || isTrLoading || trErr) {
       html += '<div class="inline-panel">';
-      html += '<div class="inline-panel-header"><span>Translate Story</span><span>Google Cloud Translation</span></div>';
+      html += '<div class="inline-panel-header"><span>Translate Story</span><span>Sarvam AI (Mayura)</span></div>';
       html += '<div class="translate-btn-row">';
       html += `<button type="button" class="btn-secondary btn-sm${activeLang === 'te' ? ' is-active' : ''}" data-translate-id="${escapeAttr(article.id)}" data-target-lang="te"${isTrLoading ? ' disabled' : ''}>తెలుగు</button>`;
       html += `<button type="button" class="btn-secondary btn-sm${activeLang === 'hi' ? ' is-active' : ''}" data-translate-id="${escapeAttr(article.id)}" data-target-lang="hi"${isTrLoading ? ' disabled' : ''}>हिन्दी</button>`;
@@ -1715,26 +1747,28 @@
       html += '</div>';
     }
 
-    // Inline OpenAI Summary Panel
-    if (isSumLoading || sumErr || activeSummary) {
-      html += '<div class="inline-panel">';
-      html += `<div class="inline-panel-header"><span>AI-Generated Summary${state.kidsMode ? ' (Kids Mode)' : ''}</span>` +
-              (activeSummary ? `<div style="display:flex;gap:6px;"><button type="button" class="cat-pill" data-sum-translate="${escapeAttr(article.id)}" data-sum-lang="te">తెలుగు</button>` +
-              `<button type="button" class="cat-pill" data-sum-translate="${escapeAttr(article.id)}" data-sum-lang="hi">हिन्दी</button>` +
-              `<button type="button" class="cat-pill" data-sum-translate="${escapeAttr(article.id)}" data-sum-lang="en">EN</button></div>` : '') +
+    // Inline AI Summary Panel — never show "AI-Generated Summary" heading when no summary exists!
+    if (isSumLoading) {
+      html += '<div class="inline-panel"><span class="reading-time-pill">Generating concise summary...</span></div>';
+    } else if (sumErr) {
+      html += '<div class="inline-panel" style="border-left-color:var(--border-strong);">' +
+              `<p class="explain-text" style="font-size:0.875rem;color:var(--ink-secondary);">${escapeHtml(sumErr.message)}</p>` +
+              (sumErr.retryable ? `<div><button type="button" class="btn-secondary btn-sm" data-summarize-id="${escapeAttr(article.id)}">Try again</button></div>` : '') +
               '</div>';
-      if (isSumLoading) {
-        html += '<span class="reading-time-pill">Generating concise summary...</span>';
-      } else if (sumErr) {
-        html += `<span style="font-size:0.8125rem;color:var(--signal-error);">${escapeHtml(sumErr)}</span>`;
-      } else if (activeSummary) {
-        html += `<p class="explain-text" style="font-size:0.875rem;"><strong>What happened:</strong> ${escapeHtml(activeSummary.whatHappened)}</p>`;
-        html += `<p class="explain-text" style="font-size:0.875rem;"><strong>Why it matters:</strong> ${escapeHtml(activeSummary.whyItMatters)}</p>`;
-        if (activeSummary.keyPoints?.length) {
-          html += '<ul class="facts-list">' + activeSummary.keyPoints.map((p) => `<li>${escapeHtml(p)}</li>`).join('') + '</ul>';
-        }
-        html += `<p class="explain-text" style="font-size:0.8125rem;color:var(--ink-secondary);"><strong>Remember:</strong> ${escapeHtml(activeSummary.remember)}</p>`;
+    } else if (activeSummary) {
+      const providerBadge = summaryMeta?.providerLabel ? ` • Powered by ${escapeHtml(summaryMeta.providerLabel)}` : '';
+      html += '<div class="inline-panel">';
+      html += `<div class="inline-panel-header"><span>AI-Generated Summary${state.kidsMode ? ' (Kids Mode)' : ''}${providerBadge}</span>` +
+              `<div style="display:flex;gap:6px;"><button type="button" class="cat-pill" data-sum-translate="${escapeAttr(article.id)}" data-sum-lang="te">తెలుగు</button>` +
+              `<button type="button" class="cat-pill" data-sum-translate="${escapeAttr(article.id)}" data-sum-lang="hi">हिन्दी</button>` +
+              `<button type="button" class="cat-pill" data-sum-translate="${escapeAttr(article.id)}" data-sum-lang="en">EN</button></div>` +
+              '</div>';
+      html += `<p class="explain-text" style="font-size:0.875rem;"><strong>What happened:</strong> ${escapeHtml(activeSummary.whatHappened)}</p>`;
+      html += `<p class="explain-text" style="font-size:0.875rem;"><strong>Why it matters:</strong> ${escapeHtml(activeSummary.whyItMatters)}</p>`;
+      if (activeSummary.keyPoints?.length) {
+        html += '<ul class="facts-list">' + activeSummary.keyPoints.map((p) => `<li>${escapeHtml(p)}</li>`).join('') + '</ul>';
       }
+      html += `<p class="explain-text" style="font-size:0.8125rem;color:var(--ink-secondary);"><strong>Remember:</strong> ${escapeHtml(activeSummary.remember)}</p>`;
       html += '</div>';
     }
 
@@ -1748,6 +1782,7 @@
     html += '<div class="short-card-actions"><div class="short-action-group">';
     html += `<button type="button" class="btn-secondary btn-sm" data-toggle-translate="${escapeAttr(article.id)}">${escapeHtml(t('btn_translate'))}</button>`;
     html += `<button type="button" class="btn-secondary btn-sm" data-summarize-id="${escapeAttr(article.id)}">${escapeHtml(t('btn_summarize'))}</button>`;
+    html += `<button type="button" class="btn-secondary btn-sm" data-listen-short="${escapeAttr(article.id)}">Listen</button>`;
     html += `<button type="button" class="btn-secondary btn-sm${saved ? ' is-saved' : ''}" data-bookmark-id="${escapeAttr(article.id)}" aria-pressed="${saved ? 'true' : 'false'}"><span class="bookmark-btn-text">${saved ? escapeHtml(t('btn_saved')) : escapeHtml(t('btn_save'))}</span></button>`;
     html += '</div>';
     html += `<button type="button" class="cat-pill" data-open-reader="${escapeAttr(article.id)}">Reader</button>`;

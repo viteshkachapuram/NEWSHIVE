@@ -42,9 +42,15 @@ Add these environment variables in **Netlify Dashboard â†’ Site configuration â†
 | ------------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `NEWSDATA_API_KEY` | Yes                  | Your NewsData.io V2 API key (primary provider)                                                                            |
 | `CURRENTS_API_KEY` | Optional             | Your Currents API key (secondary international provider, 250 req/day free tier)                                           |
-| `GOOGLE_TRANSLATE_API_KEY` | Optional (for te/hi) | Google Cloud Translation Basic API V2 key for English, Telugu (`te`), and Hindi (`hi`)                                    |
-| `OPENAI_API_KEY`   | Yes (for Daily 5 / Summarize) | Your OpenAI API key for the Responses API                                                                        |
+| `SARVAM_API_KEY` | Optional (for te/hi) | Sarvam AI Text Translation key (`mayura:v1`, `modern-colloquial`) for English, Telugu (`te`), and Hindi (`hi`) |
+| `OPENAI_API_KEY`   | Optional (Primary AI) | OpenAI Responses API key for Daily 5, GK, Quiz & Summarize                                                               |
 | `OPENAI_MODEL`     | Optional             | Defaults to `gpt-4o-mini`                                                                                                 |
+| `GEMINI_API_KEY`   | Optional (Fallback 1)| Google Gemini API key (`generateContent` fallback)                                                                        |
+| `GEMINI_MODEL`     | Optional             | Defaults to `gemini-2.5-flash`                                                                                            |
+| `GROQ_API_KEY`     | Optional (Fallback 2)| Groq API key (OpenAI-compatible fallback)                                                                                 |
+| `GROQ_MODEL`       | Optional             | Defaults to `llama-3.3-70b-versatile`                                                                                     |
+| `MISTRAL_API_KEY`  | Optional (Fallback 3)| Mistral AI API key (optional third fallback)                                                                              |
+| `MISTRAL_MODEL`    | Optional             | Defaults to `mistral-small-latest`                                                                                        |
 | `NEWSAPI_API_KEY`  | Optional             | NewsAPI.org key (secondary fallback)                                                                                      |
 | `NEWSAPI_ENABLED`  | Optional             | Set to `true` **only** in production if your account has a commercial NewsAPI licence (defaults to `false` in production) |
 | `VAPID_PUBLIC_KEY` | Yes (for Push)       | Public VAPID key generated via `npx web-push generate-vapid-keys`                                                         |

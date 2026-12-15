@@ -10,10 +10,18 @@
  *
  * AI & Translation:
  * - OpenAI Responses API: OPENAI_API_KEY, OPENAI_MODEL (Daily 5, GK, Quiz, Summarize)
- * - Google Cloud Translation Basic V2: GOOGLE_TRANSLATE_API_KEY (en, te, hi)
+ * - Sarvam AI Text Translation: SARVAM_API_KEY (mayura:v1, modern-colloquial, en-IN/te-IN/hi-IN)
  */
 
 import crypto from 'node:crypto';
+import { runWithAiFallback, getAiAvailabilitySummary } from './lib/ai/ai-router.mjs';
+import {
+  SUMMARY_JSON_SCHEMA,
+  DIGEST_JSON_SCHEMA,
+  buildSummaryPrompt,
+  buildDigestPrompt,
+  validateSummaryOutput
+} from './lib/ai/ai-schema.mjs';
 
 const CONFIG = {
   CACHE_TTL_FEED_MS: 5 * 60 * 1000,
@@ -33,7 +41,8 @@ const CONFIG = {
   NEWSAPI_TOP_ENDPOINT: 'https://newsapi.org/v2/top-headlines',
   NEWSAPI_EVERYTHING_ENDPOINT: 'https://newsapi.org/v2/everything',
   OPENAI_RESPONSES_ENDPOINT: 'https://api.openai.com/v1/responses',
-  GOOGLE_TRANSLATE_ENDPOINT: 'https://translation.googleapis.com/language/translate/v2',
+  SARVAM_TRANSLATE_ENDPOINT: 'https://api.sarvam.ai/translate',
+  SARVAM_MAX_CHARS: 950,
   DEFAULT_OPENAI_MODEL: 'gpt-4o-mini',
   DEFAULT_LANGUAGE: 'en',
   DEFAULT_PAGE_SIZE: 10
@@ -143,6 +152,11 @@ export const CATEGORY_MAP = {
 const VALID_ACTIONS = new Set(['home', 'news', 'category', 'search', 'digest', 'quiz', 'translate', 'summarize', 'status']);
 const VALID_SORTS = new Set(['publishedAt', 'relevance', 'popularity']);
 const SUPPORTED_TRANSLATE_LANGS = new Set(['en', 'te', 'hi']);
+const SARVAM_LANG_MAP = {
+  en: 'en-IN',
+  te: 'te-IN',
+  hi: 'hi-IN'
+};
 
 // Kids Mode content safety filter
 const KIDS_BLOCKED_PATTERN = /\b(murder|homicide|killed|killing|massacre|shooting|stabbing|rape|sexual assault|terrorist|terrorism|bombing|airstrike|warfare|suicide|overdose|cartel|torture|beheading|gunman|kidnapping|corpse|deadly crash|bloodshed|porn|explicit)\b/i;
@@ -152,6 +166,7 @@ const responseCache = new Map();
 const rateLimitStore = new Map();
 const inFlightDigests = new Map();
 const inFlightSummaries = new Map();
+const inFlightTranslations = new Map();
 const lastDigestRefreshByKey = new Map();
 
 /* ==========================================================================
@@ -289,7 +304,7 @@ export function getProviderConfig() {
   const currentsKey = (process.env.CURRENTS_API_KEY || '').trim();
   const newsapiKey = (process.env.NEWSAPI_API_KEY || '').trim();
   const openaiKey = (process.env.OPENAI_API_KEY || '').trim();
-  const translateKey = (process.env.GOOGLE_TRANSLATE_API_KEY || '').trim();
+  const sarvamKey = (process.env.SARVAM_API_KEY || '').trim();
   const openaiModel = (process.env.OPENAI_MODEL || CONFIG.DEFAULT_OPENAI_MODEL).trim();
 
   const deployContext = (process.env.CONTEXT || 'dev').toLowerCase();
@@ -312,7 +327,7 @@ export function getProviderConfig() {
       gdelt: 'public',
       newsapi: newsapiKey,
       openai: openaiKey,
-      translate: translateKey
+      sarvam: sarvamKey
     },
     enabled: {
       newsdata: newsdataEnabled && Boolean(newsdataKey),
@@ -320,7 +335,7 @@ export function getProviderConfig() {
       gdelt: gdeltEnabled,
       newsapi: newsapiEnabled && Boolean(newsapiKey),
       openai: Boolean(openaiKey),
-      translate: Boolean(translateKey)
+      translate: Boolean(sarvamKey)
     },
     openaiModel,
     priority: priority.length > 0 ? priority : ['newsdata', 'currents', 'gdelt'],
@@ -338,7 +353,8 @@ export function getEngineStatus() {
       gdelt: { configured: true, enabled: cfg.enabled.gdelt },
       newsapi: { configured: Boolean(cfg.keys.newsapi), enabled: cfg.enabled.newsapi },
       openai: { configured: Boolean(cfg.keys.openai), model: cfg.openaiModel },
-      translate: { configured: Boolean(cfg.keys.translate), languages: ['en', 'te', 'hi'] }
+      aiProviders: getAiAvailabilitySummary(),
+      translate: { configured: Boolean(cfg.keys.sarvam), provider: 'sarvam', model: 'mayura:v1', languages: ['en', 'te', 'hi'] }
     },
     priority: cfg.priority,
     context: cfg.context,
@@ -347,17 +363,109 @@ export function getEngineStatus() {
 }
 
 /* ==========================================================================
-   GOOGLE CLOUD TRANSLATION BASIC API V2
+   SARVAM AI TEXT TRANSLATION API (mayura:v1, modern-colloquial)
    ========================================================================== */
+
+export function chunkTextForSarvam(text, maxLen = CONFIG.SARVAM_MAX_CHARS) {
+  const clean = String(text || '').trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+
+  const chunks = [];
+  let remaining = clean;
+  while (remaining.length > maxLen) {
+    let sliceAt = remaining.lastIndexOf('. ', maxLen);
+    if (sliceAt < Math.floor(maxLen * 0.4)) {
+      sliceAt = remaining.lastIndexOf(' ', maxLen);
+    }
+    if (sliceAt <= 0) sliceAt = maxLen;
+    else sliceAt += 1;
+    chunks.push(remaining.slice(0, sliceAt).trim());
+    remaining = remaining.slice(sliceAt).trim();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+async function callSarvamTranslateSingle(apiKey, input, sourceCode, targetCode, fetchImpl) {
+  const payload = {
+    input,
+    source_language_code: sourceCode,
+    target_language_code: targetCode,
+    model: 'mayura:v1',
+    mode: 'modern-colloquial'
+  };
+
+  // At most 1 safe retry for transient 5xx / network errors (never retry 400/402/403/429)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetchImpl(CONFIG.SARVAM_TRANSLATE_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'api-subscription-key': apiKey
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(CONFIG.REQUEST_TIMEOUT_MS)
+      });
+
+      const data = await res.json().catch(() => null);
+
+      if (res.status === 403 || res.status === 401) {
+        console.error('[sarvam] auth_failed', { status: res.status });
+        return { ok: false, statusCode: res.status, errorCode: 'INVALID_API_KEY', error: 'Sarvam AI API key is invalid or unauthorized.' };
+      }
+      if (res.status === 402) {
+        console.error('[sarvam] credits_exhausted', { status: res.status });
+        return { ok: false, statusCode: 402, errorCode: 'CREDITS_EXHAUSTED', error: 'Sarvam AI free credits exhausted.' };
+      }
+      if (res.status === 429) {
+        console.error('[sarvam] rate_limited', { status: res.status });
+        return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'Sarvam AI rate limit exceeded. Please wait briefly.' };
+      }
+      if (res.status === 400) {
+        const msg = data?.error?.message || data?.message || 'Invalid translation request parameters.';
+        console.error('[sarvam] invalid_request', { status: 400, msg });
+        return { ok: false, statusCode: 400, errorCode: 'INVALID_PARAMETERS', error: msg };
+      }
+      if (!res.ok || !data || typeof data.translated_text !== 'string') {
+        const msg = data?.error?.message || data?.message || `Sarvam AI HTTP ${res.status} error.`;
+        if (attempt === 0 && res.status >= 500) {
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+        return { ok: false, statusCode: res.status || 502, errorCode: 'PROVIDER_UNAVAILABLE', error: msg };
+      }
+
+      return { ok: true, translatedText: data.translated_text };
+    } catch (err) {
+      const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      console.error('[sarvam] network_failure', { message: err.message });
+      return {
+        ok: false,
+        statusCode: 504,
+        errorCode: 'NETWORK_FAILURE',
+        error: isTimeout ? 'Sarvam AI translation timed out.' : 'Network error contacting Sarvam AI.'
+      };
+    }
+  }
+  return { ok: false, statusCode: 502, errorCode: 'PROVIDER_UNAVAILABLE', error: 'Sarvam AI translation failed.' };
+}
 
 export async function handleTranslate(body, fetchImpl = fetch) {
   const target = String(body?.target || '').toLowerCase().trim();
-  if (!SUPPORTED_TRANSLATE_LANGS.has(target)) {
+  const source = String(body?.source || 'en').toLowerCase().trim();
+
+  if (!SUPPORTED_TRANSLATE_LANGS.has(target) || !SUPPORTED_TRANSLATE_LANGS.has(source)) {
     return {
       ok: false,
       statusCode: 400,
       errorCode: 'INVALID_PARAMETERS',
-      error: 'Target language must be one of: en, te, hi.'
+      error: 'Source and target languages must be one of: en, te, hi.'
     };
   }
 
@@ -371,12 +479,12 @@ export async function handleTranslate(body, fetchImpl = fetch) {
     };
   }
 
-  const texts = rawTexts.map((t) => String(t || '').trim().slice(0, 1200));
+  const texts = rawTexts.map((t) => String(t || '').trim().slice(0, 2500));
   const totalChars = texts.reduce((sum, t) => sum + t.length, 0);
-  if (totalChars === 0) {
-    return { ok: true, target, translations: texts, attribution: 'Translated by Google', fromCache: true };
+  if (totalChars === 0 || source === target) {
+    return { ok: true, source, target, translations: texts, attribution: null, fromCache: true };
   }
-  if (totalChars > 6000) {
+  if (totalChars > 8000) {
     return {
       ok: false,
       statusCode: 400,
@@ -385,99 +493,72 @@ export async function handleTranslate(body, fetchImpl = fetch) {
     };
   }
 
-  if (target === 'en' && body?.source === 'en') {
-    return { ok: true, target, translations: texts, attribution: null, fromCache: true };
-  }
-
-  const cacheHash = crypto.createHash('sha256').update(`${target}:${texts.join('\u0000')}`).digest('hex').slice(0, 24);
-  const cacheKey = `tr_${target}_${cacheHash}`;
+  const cacheHash = crypto.createHash('sha256').update(`${source}:${target}:${texts.join('\u0000')}`).digest('hex').slice(0, 24);
+  const cacheKey = `tr_sarvam_${source}_${target}_${cacheHash}`;
   const cached = getCache(cacheKey);
   if (cached) {
     return { ...cached, fromCache: true };
   }
 
+  if (inFlightTranslations.has(cacheKey)) {
+    return inFlightTranslations.get(cacheKey);
+  }
+
   const cfg = getProviderConfig();
-  if (!cfg.keys.translate) {
+  if (!cfg.keys.sarvam) {
     return {
       ok: false,
       statusCode: 503,
       errorCode: 'TRANSLATE_NOT_CONFIGURED',
-      error: 'Google Cloud Translation API key is not configured on the server (GOOGLE_TRANSLATE_API_KEY).'
+      error: 'Sarvam AI API key is not configured on the server (SARVAM_API_KEY).'
     };
   }
 
-  try {
-    const endpoint = `${CONFIG.GOOGLE_TRANSLATE_ENDPOINT}?key=${encodeURIComponent(cfg.keys.translate)}`;
-    const payload = { q: texts, target, format: 'text' };
-    if (body?.source && SUPPORTED_TRANSLATE_LANGS.has(String(body.source).toLowerCase())) {
-      payload.source = String(body.source).toLowerCase();
+  const sourceCode = SARVAM_LANG_MAP[source];
+  const targetCode = SARVAM_LANG_MAP[target];
+
+  const job = (async () => {
+    const translations = [];
+    for (const itemText of texts) {
+      if (!itemText) {
+        translations.push('');
+        continue;
+      }
+      const chunks = chunkTextForSarvam(itemText, CONFIG.SARVAM_MAX_CHARS);
+      const translatedChunks = [];
+      for (const chunk of chunks) {
+        const res = await callSarvamTranslateSingle(cfg.keys.sarvam, chunk, sourceCode, targetCode, fetchImpl);
+        if (!res.ok) {
+          return res;
+        }
+        translatedChunks.push(res.translatedText);
+      }
+      translations.push(translatedChunks.join(' '));
     }
 
-    const res = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(CONFIG.REQUEST_TIMEOUT_MS)
-    });
-
-    const data = await res.json().catch(() => null);
-
-    if (res.status === 401 || res.status === 403) {
-      console.error('[translate] auth_failed', { status: res.status });
-      return { ok: false, statusCode: res.status, errorCode: 'INVALID_API_KEY', error: 'Google Translation API key is invalid or unauthorized.' };
-    }
-    if (res.status === 429) {
-      console.error('[translate] quota_exhausted', { status: res.status });
-      return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'Google Translation quota or rate limit exceeded.' };
-    }
-    if (!res.ok || !Array.isArray(data?.data?.translations)) {
-      const msg = data?.error?.message || `Google Translation HTTP ${res.status} error.`;
-      console.error('[translate] provider_error', { status: res.status, msg });
-      return { ok: false, statusCode: res.status || 502, errorCode: 'PROVIDER_UNAVAILABLE', error: msg };
-    }
-
-    const translations = data.data.translations.map((item) => decodeHtmlEntities(item.translatedText || ''));
     const result = {
       ok: true,
+      source,
       target,
+      model: 'mayura:v1',
       translations,
-      attribution: 'Translated by Google',
+      attribution: 'Translated by Sarvam AI',
       fromCache: false
     };
 
     setCache(cacheKey, result, CONFIG.CACHE_TTL_TRANSLATE_MS);
     return result;
-  } catch (err) {
-    const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
-    console.error('[translate] network_failure', { message: err.message });
-    return {
-      ok: false,
-      statusCode: 504,
-      errorCode: 'NETWORK_FAILURE',
-      error: isTimeout ? 'Translation request timed out.' : 'Network error contacting Google Translation API.'
-    };
-  }
+  })().finally(() => {
+    inFlightTranslations.delete(cacheKey);
+  });
+
+  inFlightTranslations.set(cacheKey, job);
+  return job;
 }
 
 /* ==========================================================================
-   OPENAI ON-DEMAND ARTICLE SUMMARIZATION
+   MULTI-PROVIDER AI ARTICLE SUMMARIZATION
    ========================================================================== */
-
-const SUMMARY_JSON_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['whatHappened', 'whyItMatters', 'keyPoints', 'remember', 'insufficientSource'],
-  properties: {
-    whatHappened: { type: 'string' },
-    whyItMatters: { type: 'string' },
-    keyPoints: {
-      type: 'array',
-      items: { type: 'string' }
-    },
-    remember: { type: 'string' },
-    insufficientSource: { type: 'boolean' }
-  }
-};
 
 export async function handleSummarize(body, fetchImpl = fetch) {
   const headline = cleanText(body?.headline || '').slice(0, 240);
@@ -493,13 +574,12 @@ export async function handleSummarize(body, fetchImpl = fetch) {
     return { ok: false, statusCode: 400, errorCode: 'INVALID_PARAMETERS', error: 'Article headline is required.' };
   }
 
-  // Respect Guardian licensing restriction
   if (/theguardian\.com/i.test(url) || /guardian/i.test(publisher)) {
     return {
       ok: false,
       statusCode: 403,
       errorCode: 'SOURCE_RESTRICTED',
-      error: 'AI summarization is disabled for Guardian content per licensing policy. Read the original article directly.'
+      error: 'Summary unavailable for this publisher. You can still read the news story.'
     };
   }
 
@@ -513,97 +593,50 @@ export async function handleSummarize(body, fetchImpl = fetch) {
     return inFlightSummaries.get(cacheKey);
   }
 
-  const cfg = getProviderConfig();
-  if (!cfg.keys.openai) {
-    return {
-      ok: false,
-      statusCode: 503,
-      errorCode: 'OPENAI_NOT_CONFIGURED',
-      error: 'OpenAI API key is not configured on the server (OPENAI_API_KEY).'
-    };
-  }
-
   const job = (async () => {
-    const toneInstruction = kidsMode
-      ? 'Write for curious students aged 9-14 using very simple words, short sentences, and a friendly educational tone.'
-      : 'Write in clear, simple English with no unnecessary technical jargon.';
+    const { instructions, input } = buildSummaryPrompt({
+      id, headline, description, publisher, publishedAt, category, url, kidsMode
+    });
 
-    const instructions = [
-      'You are an accurate news summarizer for NEWSHIVE.',
-      toneInstruction,
-      'Create a compact 40-60 word summary containing:',
-      '- whatHappened: 1 concise sentence.',
-      '- whyItMatters: 1 concise sentence.',
-      '- keyPoints: exactly 3 short bullet points grounded strictly in the provided headline and description.',
-      '- remember: 1 short takeaway sentence.',
-      'STRICT FACTUALITY:',
-      'Never invent numbers, quotes, people, dates, or causes not present in the source.',
-      'If the source description is empty or too short to explain details, set insufficientSource to true and summarize only what the headline states.'
-    ].join('\n');
-
-    const inputPayload = JSON.stringify({ headline, description, publisher, publishedAt, category, url });
-
-    try {
-      const res = await fetchImpl(CONFIG.OPENAI_RESPONSES_ENDPOINT, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${cfg.keys.openai}`
-        },
-        body: JSON.stringify({
-          model: cfg.openaiModel,
-          instructions,
-          input: inputPayload,
-          max_output_tokens: 450,
-          text: {
-            format: {
-              type: 'json_schema',
-              name: 'newshive_article_summary',
-              strict: true,
-              schema: SUMMARY_JSON_SCHEMA
-            }
-          }
-        }),
-        signal: AbortSignal.timeout(CONFIG.OPENAI_TIMEOUT_MS)
-      });
-
-      const data = await res.json().catch(() => null);
-      if (res.status === 401 || res.status === 403) {
-        return { ok: false, statusCode: res.status, errorCode: 'INVALID_API_KEY', error: 'OpenAI authentication failed.' };
+    const aiRes = await runWithAiFallback({
+      instructions,
+      input,
+      schema: SUMMARY_JSON_SCHEMA,
+      schemaName: 'newshive_article_summary',
+      maxTokens: 450,
+      timeoutMs: CONFIG.OPENAI_TIMEOUT_MS,
+      fetchImpl,
+      validateFn: (raw) => {
+        const check = validateSummaryOutput(raw, id);
+        return check.ok ? { ok: true, value: check.summary } : check;
       }
-      if (res.status === 429) {
-        return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'OpenAI rate limit or credit quota exceeded.' };
-      }
-      if (!res.ok || !data || data.status === 'incomplete') {
-        return { ok: false, statusCode: res.status || 502, errorCode: 'PROVIDER_UNAVAILABLE', error: data?.error?.message || 'OpenAI summarization failed.' };
-      }
+    });
 
-      const extracted = extractResponsesText(data);
-      if (extracted.refusal || !extracted.text) {
-        return { ok: false, statusCode: 502, errorCode: 'MALFORMED_RESPONSE', error: extracted.refusal || 'Empty summary from OpenAI.' };
-      }
-
-      const parsed = JSON.parse(extracted.text);
-      const summary = {
-        whatHappened: cleanText(parsed.whatHappened),
-        whyItMatters: cleanText(parsed.whyItMatters),
-        keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.map(cleanText).filter(Boolean).slice(0, 3) : [],
-        remember: cleanText(parsed.remember),
-        insufficientSource: Boolean(parsed.insufficientSource)
-      };
-
-      const result = { ok: true, id, summary, isAiSummary: true, kidsMode, fromCache: false };
-      setCache(cacheKey, result, CONFIG.CACHE_TTL_SUMMARY_MS);
-      return result;
-    } catch (err) {
-      const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+    if (!aiRes.ok) {
       return {
         ok: false,
-        statusCode: 504,
-        errorCode: 'NETWORK_FAILURE',
-        error: isTimeout ? 'Summarization timed out.' : `OpenAI request failed: ${err.message}`
+        statusCode: 503,
+        errorCode: aiRes.errorCode,
+        error: 'Summary temporarily unavailable. You can still read the news story.',
+        diagnostics: aiRes.diagnostics
       };
     }
+
+    const result = {
+      ok: true,
+      id,
+      summary: aiRes.data,
+      isAiSummary: true,
+      kidsMode,
+      providerUsed: aiRes.providerUsed,
+      providerLabel: aiRes.providerLabel,
+      modelUsed: aiRes.modelUsed,
+      fallbackTriggered: aiRes.fallbackTriggered,
+      diagnostics: aiRes.diagnostics,
+      fromCache: false
+    };
+    setCache(cacheKey, result, CONFIG.CACHE_TTL_SUMMARY_MS);
+    return result;
   })().finally(() => {
     inFlightSummaries.delete(cacheKey);
   });
@@ -716,28 +749,24 @@ async function buildDailyDigestPipeline(digestDate, language, cacheKey, refresh,
   }
 
   const candidates = selectDiverseCandidates(aiEligiblePool, 12);
-  const cfg = getProviderConfig();
+  const { instructions, input } = buildDigestPrompt({ digestDate, candidates, kidsMode });
 
-  if (!cfg.keys.openai) {
-    return {
-      ok: true,
-      digestDate,
-      kidsMode,
-      generatedAt: new Date().toISOString(),
-      providerUsed,
-      fallbackTriggered,
-      aiAvailable: false,
-      aiError: 'OpenAI API key is not configured on the server.',
-      fallbackArticles: candidates.slice(0, 5),
-      readingTimeMinutes: 0,
-      stories: [],
-      gkFacts: [],
-      quiz: [],
-      goodNews: []
-    };
-  }
-
-  const aiResult = await generateDigestWithOpenAI(cfg.keys.openai, cfg.openaiModel, digestDate, candidates, kidsMode, fetchImpl);
+  const aiResult = await runWithAiFallback({
+    instructions,
+    input,
+    schema: DIGEST_JSON_SCHEMA,
+    schemaName: 'newshive_daily_digest',
+    maxTokens: 4500,
+    timeoutMs: CONFIG.OPENAI_TIMEOUT_MS,
+    fetchImpl,
+    validateFn: (raw) => {
+      const grounded = validateAndGroundDigest(raw, candidates, digestDate);
+      if (!grounded.stories || grounded.stories.length === 0) {
+        return { ok: false, error: 'Digest contained zero grounded stories.' };
+      }
+      return { ok: true, value: grounded };
+    }
+  });
 
   if (!aiResult.ok) {
     return {
@@ -748,7 +777,7 @@ async function buildDailyDigestPipeline(digestDate, language, cacheKey, refresh,
       providerUsed,
       fallbackTriggered,
       aiAvailable: false,
-      aiError: aiResult.error,
+      aiError: 'Daily 5 AI explanations are temporarily unavailable. You can still read today’s news stories below.',
       fallbackArticles: candidates.slice(0, 5),
       readingTimeMinutes: 0,
       stories: [],
@@ -758,7 +787,7 @@ async function buildDailyDigestPipeline(digestDate, language, cacheKey, refresh,
     };
   }
 
-  const validated = validateAndGroundDigest(aiResult.data, candidates, digestDate);
+  const validated = aiResult.data;
 
   const payload = {
     ok: true,
@@ -767,7 +796,10 @@ async function buildDailyDigestPipeline(digestDate, language, cacheKey, refresh,
     generatedAt: new Date().toISOString(),
     providerUsed,
     fallbackTriggered,
-    aiModel: cfg.openaiModel,
+    aiModel: aiResult.modelUsed,
+    aiProviderUsed: aiResult.providerUsed,
+    aiProviderLabel: aiResult.providerLabel,
+    aiFallbackTriggered: aiResult.fallbackTriggered,
     aiAvailable: true,
     aiError: null,
     readingTimeMinutes: validated.readingTimeMinutes,
@@ -855,168 +887,8 @@ function selectDiverseCandidates(articles, limit) {
 }
 
 /* ==========================================================================
-   OPENAI RESPONSES API + STRICT SCHEMA & SOURCE GROUNDING
+   SOURCE GROUNDING & DIGEST VALIDATION
    ========================================================================== */
-
-const DIGEST_JSON_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['digestDate', 'stories', 'gkFacts', 'quiz'],
-  properties: {
-    digestDate: { type: 'string' },
-    stories: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: [
-          'sourceArticleId', 'topicCategory', 'whatHappened', 'whyItHappened',
-          'whyItMatters', 'whoIsAffected', 'whatToUnderstand', 'importantFacts',
-          'keyTerm', 'isPositiveDevelopment', 'positiveHighlight'
-        ],
-        properties: {
-          sourceArticleId: { type: 'string' },
-          topicCategory: { type: 'string' },
-          whatHappened: { type: 'string' },
-          whyItHappened: { type: ['string', 'null'] },
-          whyItMatters: { type: 'string' },
-          whoIsAffected: { type: 'string' },
-          whatToUnderstand: { type: 'string' },
-          importantFacts: { type: 'array', items: { type: 'string' } },
-          keyTerm: {
-            type: ['object', 'null'],
-            additionalProperties: false,
-            required: ['term', 'definition'],
-            properties: { term: { type: 'string' }, definition: { type: 'string' } }
-          },
-          isPositiveDevelopment: { type: 'boolean' },
-          positiveHighlight: { type: ['string', 'null'] }
-        }
-      }
-    },
-    gkFacts: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['title', 'fact', 'easyExplanation', 'whyItMatters', 'domain', 'sourceArticleId'],
-        properties: {
-          title: { type: 'string' },
-          fact: { type: 'string' },
-          easyExplanation: { type: 'string' },
-          whyItMatters: { type: 'string' },
-          domain: { type: 'string' },
-          sourceArticleId: { type: ['string', 'null'] }
-        }
-      }
-    },
-    quiz: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['question', 'options', 'correctIndex', 'explanation', 'sourceArticleId'],
-        properties: {
-          question: { type: 'string' },
-          options: { type: 'array', items: { type: 'string' } },
-          correctIndex: { type: 'integer' },
-          explanation: { type: 'string' },
-          sourceArticleId: { type: 'string' }
-        }
-      }
-    }
-  }
-};
-
-async function generateDigestWithOpenAI(apiKey, model, digestDate, candidates, kidsMode, fetchImpl) {
-  const targetStoryCount = Math.min(5, candidates.length);
-
-  const boundedArticles = candidates.map((a) => ({
-    id: a.id,
-    headline: a.headline.slice(0, 220),
-    description: (a.description || '').slice(0, 420),
-    publisher: a.publisher,
-    publishedAt: a.publishedAt,
-    category: a.category,
-    url: a.url
-  }));
-
-  const audienceNote = kidsMode
-    ? 'AUDIENCE: Curious students aged 9-14 (Kids Mode). Use short sentences, very easy vocabulary, friendly examples, and exclude frightening or violent topics.'
-    : 'AUDIENCE: Students and general readers seeking clear 5-minute daily understanding.';
-
-  const instructions = [
-    'You are the educational editor for NEWSHIVE ("The World. Without the Noise.").',
-    audienceNote,
-    'STRICT FACTUALITY RULES:',
-    '1. Base all news stories and quiz questions ONLY on the provided source articles. NEVER invent events, statistics, quotes, people, organizations, dates, or URLs.',
-    '2. Every story and quiz item MUST reference an exact "id" from the provided articles in "sourceArticleId".',
-    '3. If a source description does not explain why something happened, set "whyItHappened" to null.',
-    `4. Select up to ${targetStoryCount} stories prioritizing public importance, educational value, category diversity, and timeliness.`,
-    '5. Set "isPositiveDevelopment" to true ONLY when the reporting genuinely describes verified progress.',
-    '6. Provide 5 accurate Knowledge Corner GK facts (Science, Space, Environment, Tech, Geography, History, Health, Education).',
-    '7. Provide 5 multiple-choice quiz questions based on the selected digest stories, each with EXACTLY 4 distinct options and "correctIndex" 0..3.'
-  ].join('\n');
-
-  try {
-    const res = await fetchImpl(CONFIG.OPENAI_RESPONSES_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        model,
-        instructions,
-        input: JSON.stringify({ digestDate, targetStoryCount, sourceArticles: boundedArticles }),
-        max_output_tokens: 4500,
-        text: {
-          format: {
-            type: 'json_schema',
-            name: 'newshive_daily_digest',
-            strict: true,
-            schema: DIGEST_JSON_SCHEMA
-          }
-        }
-      }),
-      signal: AbortSignal.timeout(CONFIG.OPENAI_TIMEOUT_MS)
-    });
-
-    const data = await res.json().catch(() => null);
-    if (res.status === 401 || res.status === 403) return { ok: false, error: 'OpenAI authentication failed.' };
-    if (res.status === 429) return { ok: false, error: 'OpenAI rate limit or credit quota exceeded.' };
-    if (!res.ok || !data || data.status === 'incomplete') {
-      return { ok: false, error: data?.error?.message || `OpenAI API returned HTTP ${res.status}.` };
-    }
-
-    const extracted = extractResponsesText(data);
-    if (extracted.refusal) return { ok: false, error: `OpenAI declined: ${extracted.refusal}` };
-    if (!extracted.text) return { ok: false, error: 'OpenAI returned an empty digest response.' };
-
-    return { ok: true, data: JSON.parse(extracted.text) };
-  } catch (err) {
-    if (err.name === 'TimeoutError' || err.name === 'AbortError') return { ok: false, error: 'OpenAI digest generation timed out.' };
-    return { ok: false, error: `OpenAI request failed: ${err.message}` };
-  }
-}
-
-function extractResponsesText(data) {
-  if (typeof data.output_text === 'string' && data.output_text.trim()) {
-    return { text: data.output_text, refusal: null };
-  }
-  let text = '';
-  if (Array.isArray(data.output)) {
-    for (const item of data.output) {
-      if (item?.type === 'message' && Array.isArray(item.content)) {
-        for (const part of item.content) {
-          if (part?.type === 'refusal') return { text: '', refusal: part.refusal || 'Content refusal' };
-          if (part?.type === 'output_text' && typeof part.text === 'string') text += part.text;
-        }
-      }
-    }
-  }
-  return { text, refusal: null };
-}
 
 export function validateAndGroundDigest(aiData, candidates, digestDate) {
   const articleMap = new Map(candidates.map((a) => [a.id, a]));
@@ -1402,10 +1274,13 @@ function normalizeNewsDataArticle(item, requestedCategory) {
   const rawPubDate = item.published_at || item.pubDate || '';
   const rawId = item.id || item.article_id || articleUrl;
 
+  const rawContent = (item.content && !/ONLY AVAILABLE IN/i.test(item.content)) ? cleanText(item.content) : '';
+
   return {
     id: buildArticleId('newsdata', rawId),
     headline: cleanText(item.title),
     description: cleanText(item.description || item.meta_description || ''),
+    content: rawContent,
     imageUrl: validateImageUrl(rawImage),
     publisher: cleanText(rawPublisher),
     author: cleanText(author),
@@ -1837,5 +1712,6 @@ export function __clearCachesForTest() {
   rateLimitStore.clear();
   inFlightDigests.clear();
   inFlightSummaries.clear();
+  inFlightTranslations.clear();
   lastDigestRefreshByKey.clear();
 }

@@ -2038,6 +2038,35 @@ a {
   cursor: pointer;
 }
 
+.header-search-form {
+  display: flex;
+  align-items: center;
+}
+
+.header-search-input {
+  width: 150px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 0.8125rem;
+  transition: width var(--transition-fast), border-color var(--transition-fast);
+}
+
+.header-search-input:focus {
+  outline: none;
+  width: 200px;
+  border-color: var(--accent);
+}
+
+@media (max-width: 768px) {
+  .header-search-form {
+    display: none;
+  }
+}
+
 .kids-toggle-btn {
   display: inline-flex;
   align-items: center;
