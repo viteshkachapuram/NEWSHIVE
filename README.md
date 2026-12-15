@@ -40,8 +40,10 @@ Add these environment variables in **Netlify Dashboard â†’ Site configuration â†
 
 | Variable           | Required             | Description                                                                                                               |
 | ------------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `NEWSDATA_API_KEY` | Yes                  | Your NewsData.io V2 API key (free tier: 200 credits/day, 10 articles/request)                                             |
-| `OPENAI_API_KEY`   | Yes (for Daily 5 AI) | Your OpenAI API key for the Responses API                                                                                 |
+| `NEWSDATA_API_KEY` | Yes                  | Your NewsData.io V2 API key (primary provider)                                                                            |
+| `CURRENTS_API_KEY` | Optional             | Your Currents API key (secondary international provider, 250 req/day free tier)                                           |
+| `GOOGLE_TRANSLATE_API_KEY` | Optional (for te/hi) | Google Cloud Translation Basic API V2 key for English, Telugu (`te`), and Hindi (`hi`)                                    |
+| `OPENAI_API_KEY`   | Yes (for Daily 5 / Summarize) | Your OpenAI API key for the Responses API                                                                        |
 | `OPENAI_MODEL`     | Optional             | Defaults to `gpt-4o-mini`                                                                                                 |
 | `NEWSAPI_API_KEY`  | Optional             | NewsAPI.org key (secondary fallback)                                                                                      |
 | `NEWSAPI_ENABLED`  | Optional             | Set to `true` **only** in production if your account has a commercial NewsAPI licence (defaults to `false` in production) |

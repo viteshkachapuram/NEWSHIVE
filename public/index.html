@@ -1,13 +1,13 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-kids="false">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="description" content="NEWSHIVE — The World. Without the Noise. Daily 5-minute news digest, simple explanations, general knowledge, and news quiz.">
+  <meta name="description" content="NEWSHIVE — The World. Without the Noise. Multilingual short news, Daily 5 digest, GK, quizzes, and Kids Mode.">
   <title>NEWSHIVE — The World. Without the Noise.</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Noto+Sans+Devanagari:wght@400;500;600&family=Noto+Sans+Telugu:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -17,7 +17,7 @@
 
   <header class="site-header" role="banner">
     <div class="container header-main">
-      <a href="#daily5" class="brand" id="brandHomeLink" aria-label="NEWSHIVE Daily 5 Home">
+      <a href="#wire" class="brand" id="brandHomeLink" aria-label="NEWSHIVE Home">
         <span class="brand-mark" aria-hidden="true">N</span>
         <span class="brand-text">
           <span class="brand-name">NEWSHIVE</span>
@@ -26,40 +26,41 @@
       </a>
 
       <nav class="primary-nav" aria-label="Primary sections">
-        <button type="button" class="nav-link is-active" data-view="daily5">Daily 5</button>
-        <button type="button" class="nav-link" data-view="wire">News Wire</button>
-        <button type="button" class="nav-link" data-view="category" data-category="india">India</button>
-        <button type="button" class="nav-link" data-view="category" data-category="world">World</button>
-        <button type="button" class="nav-link" data-view="category" data-category="science">Science</button>
-        <button type="button" class="nav-link" data-view="category" data-category="technology">Technology</button>
-        <button type="button" class="nav-link" data-view="category" data-category="health">Health</button>
-        <button type="button" class="nav-link" data-view="category" data-category="environment">Environment</button>
-        <button type="button" class="nav-link" data-view="category" data-category="education">Education</button>
+        <button type="button" class="nav-link is-active" data-view="wire" data-i18n="nav_latest">Latest</button>
+        <button type="button" class="nav-link" data-view="daily5" data-i18n="nav_daily5">Daily 5</button>
+        <button type="button" class="nav-link" data-view="gk" data-i18n="nav_gk">Knowledge Corner</button>
+        <button type="button" class="nav-link" data-view="category" data-category="india" data-i18n="cat_india">India</button>
+        <button type="button" class="nav-link" data-view="category" data-category="world" data-i18n="cat_world">World</button>
+        <button type="button" class="nav-link" data-view="category" data-category="science" data-i18n="cat_science">Science</button>
+        <button type="button" class="nav-link" data-view="category" data-category="technology" data-i18n="cat_technology">Technology</button>
       </nav>
 
       <div class="header-actions">
+        <select id="langSelect" class="lang-select" aria-label="Select reading language">
+          <option value="en">English</option>
+          <option value="te">తెలుగు</option>
+          <option value="hi">हिन्दी</option>
+        </select>
+
         <button type="button" class="icon-btn" id="navSearchBtn" data-view="search" aria-label="Search articles">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
-          <span class="icon-btn-label">Search</span>
+          <span class="icon-btn-label" data-i18n="nav_search">Search</span>
         </button>
 
-        <button type="button" class="icon-btn" id="navBookmarksBtn" data-view="bookmarks" aria-label="Saved items">
+        <button type="button" class="icon-btn" id="navBookmarksBtn" data-view="bookmarks" aria-label="Saved bookmarks">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
           </svg>
-          <span class="icon-btn-label">Saved</span>
+          <span class="icon-btn-label" data-i18n="nav_saved">Saved</span>
           <span class="bookmark-count" id="bookmarkCountBadge">0</span>
         </button>
 
-        <button type="button" class="icon-btn" id="navNotificationsBtn" aria-label="Notification settings">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
-            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
-          </svg>
-          <span class="notify-dot" id="notifyActiveDot" style="display:none;" aria-hidden="true"></span>
+        <button type="button" class="kids-toggle-btn" id="kidsModeToggleBtn" aria-pressed="false" aria-label="Toggle Kids Mode">
+          <span class="kids-dot" aria-hidden="true"></span>
+          <span>Kids Mode</span>
         </button>
 
         <button type="button" class="icon-btn" id="themeToggleBtn" aria-label="Toggle color theme">
@@ -78,6 +79,14 @@
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
           </svg>
         </button>
+
+        <button type="button" class="icon-btn" id="navNotificationsBtn" aria-label="Notification settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+          </svg>
+          <span class="notify-dot" id="notifyActiveDot" style="display:none;" aria-hidden="true"></span>
+        </button>
       </div>
     </div>
 
@@ -89,11 +98,11 @@
     </div>
   </header>
 
-  <section class="breaking-strip" id="breakingStrip" style="display:none;" aria-label="Breaking news">
+  <section class="breaking-strip" id="breakingStrip" style="display:none;" aria-label="Latest headline">
     <div class="container breaking-inner">
       <span class="breaking-badge">
         <span class="breaking-dot" aria-hidden="true"></span>
-        <span>Breaking</span>
+        <span>Dispatch</span>
       </span>
       <button type="button" class="breaking-headline" id="breakingHeadlineBtn"></button>
       <span class="breaking-meta" id="breakingMeta"></span>
@@ -117,12 +126,36 @@
 
   <main id="appMain" class="container main-content" role="main"></main>
 
+  <!-- Fixed / Contextual Active-Story Reading Toolbar -->
+  <aside class="reading-toolbar" id="readingToolbar" style="display:none;" aria-label="Active story actions">
+    <div class="container reading-toolbar-inner">
+      <div class="toolbar-active-info">
+        <span class="toolbar-active-label">Active story</span>
+        <span class="toolbar-active-title" id="toolbarActiveTitle">Select or scroll to a story</span>
+      </div>
+      <div class="toolbar-actions">
+        <button type="button" class="icon-btn" id="toolbarTranslateBtn" aria-label="Translate active story">
+          <span>Translate</span>
+        </button>
+        <button type="button" class="icon-btn" id="toolbarSummarizeBtn" aria-label="Summarize active story">
+          <span>Summarize</span>
+        </button>
+        <button type="button" class="icon-btn" id="toolbarBookmarkBtn" aria-label="Bookmark active story">
+          <span id="toolbarBookmarkText">Save</span>
+        </button>
+        <button type="button" class="icon-btn" id="toolbarShareBtn" aria-label="Share active story">
+          <span>Share</span>
+        </button>
+      </div>
+    </div>
+  </aside>
+
   <footer class="site-footer" role="contentinfo">
     <div class="container footer-inner">
       <div>
         <strong>NEWSHIVE</strong> — Stay Informed. Learn Something New. Every Day.
       </div>
-      <div id="footerProviderStatus">Daily 5-Minute Edition</div>
+      <div id="footerProviderStatus">Multilingual Editorial Wire</div>
     </div>
   </footer>
 

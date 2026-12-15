@@ -1,116 +1,157 @@
 /**
- * NEWSHIVE — Minimal Netlify Serverless Function (/.netlify/functions/api)
+ * NEWSHIVE — Unified Netlify Serverless API (/.netlify/functions/api)
  * Tagline: The World. Without the Noise.
  *
- * Responsibilities:
- * - Securely reads NEWSDATA_API_KEY, NEWSAPI_API_KEY, NEWSAPI_ENABLED,
- *   OPENAI_API_KEY, and OPENAI_MODEL from Netlify environment variables.
- * - Serves regular news (home, category, search) via NewsData.io V2 + optional licensed NewsAPI.org.
- * - Generates the DAILY 5 digest, Knowledge Corner GK facts, Good News classification,
- *   and 5-question Daily Quiz via the OpenAI Responses API with strict JSON Schema validation.
- * - Enforces source-ID grounding (AI cannot invent articles or source URLs).
- * - Implements in-memory caching, in-flight deduplication, CDN cache headers, and rate limiting.
+ * Providers (Priority: NewsData.io -> Currents API -> GDELT DOC 2.0 -> optional licensed NewsAPI.org):
+ * - NewsData.io V2: NEWSDATA_API_KEY
+ * - Currents API: CURRENTS_API_KEY
+ * - GDELT DOC 2.0: No API key required (article-discovery source)
+ * - NewsAPI.org: NEWSAPI_API_KEY + NEWSAPI_ENABLED=true (licensed production only)
+ *
+ * AI & Translation:
+ * - OpenAI Responses API: OPENAI_API_KEY, OPENAI_MODEL (Daily 5, GK, Quiz, Summarize)
+ * - Google Cloud Translation Basic V2: GOOGLE_TRANSLATE_API_KEY (en, te, hi)
  */
 
 import crypto from 'node:crypto';
 
 const CONFIG = {
-  CACHE_TTL_FEED_MS: 5 * 60 * 1000,      // 5 minutes for regular news feeds
-  CACHE_TTL_SEARCH_MS: 3 * 60 * 1000,    // 3 minutes for search
-  CACHE_TTL_DIGEST_MS: 60 * 60 * 1000,   // 1 hour in-memory for daily digest
-  REQUEST_TIMEOUT_MS: 9000,
+  CACHE_TTL_FEED_MS: 5 * 60 * 1000,
+  CACHE_TTL_SEARCH_MS: 3 * 60 * 1000,
+  CACHE_TTL_DIGEST_MS: 60 * 60 * 1000,
+  CACHE_TTL_TRANSLATE_MS: 24 * 60 * 60 * 1000,
+  CACHE_TTL_SUMMARY_MS: 24 * 60 * 60 * 1000,
+  REQUEST_TIMEOUT_MS: 12000,
   OPENAI_TIMEOUT_MS: 35000,
   RATE_LIMIT_WINDOW_MS: 60 * 1000,
-  RATE_LIMIT_MAX_REQ: 60,
-  REFRESH_COOLDOWN_MS: 5 * 60 * 1000,    // Prevent accidental repeated OpenAI generation
+  RATE_LIMIT_MAX_REQ: 80,
+  REFRESH_COOLDOWN_MS: 5 * 60 * 1000,
   NEWSDATA_ENDPOINT: 'https://newsdata.io/api/2/news',
+  CURRENTS_LATEST_ENDPOINT: 'https://api.currentsapi.services/v1/latest-news',
+  CURRENTS_SEARCH_ENDPOINT: 'https://api.currentsapi.services/v1/search',
+  GDELT_DOC_ENDPOINT: 'https://api.gdeltproject.org/api/v2/doc/doc',
   NEWSAPI_TOP_ENDPOINT: 'https://newsapi.org/v2/top-headlines',
   NEWSAPI_EVERYTHING_ENDPOINT: 'https://newsapi.org/v2/everything',
   OPENAI_RESPONSES_ENDPOINT: 'https://api.openai.com/v1/responses',
+  GOOGLE_TRANSLATE_ENDPOINT: 'https://translation.googleapis.com/language/translate/v2',
   DEFAULT_OPENAI_MODEL: 'gpt-4o-mini',
   DEFAULT_LANGUAGE: 'en',
-  DEFAULT_PAGE_SIZE: 10                  // Respects NewsData.io free-tier 10 articles/request limit
+  DEFAULT_PAGE_SIZE: 10
 };
 
 export const CATEGORY_MAP = {
   'top': {
     label: 'Top Stories',
     newsdata: { category: 'top', language: 'en' },
+    currents: { category: 'general', language: 'en' },
+    gdelt: { query: 'world OR science OR technology OR economy' },
     newsapi: { endpoint: 'top', category: 'general', language: 'en' }
   },
   'latest': {
     label: 'Latest',
     newsdata: { language: 'en' },
+    currents: { language: 'en' },
+    gdelt: { query: 'international OR science OR technology OR India' },
     newsapi: { endpoint: 'top', language: 'en' }
   },
   'india': {
     label: 'India',
     newsdata: { country: 'in', language: 'en' },
+    currents: { country: 'IN', language: 'en' },
+    gdelt: { query: 'India OR New Delhi OR Mumbai OR Bengaluru' },
     newsapi: { endpoint: 'top', country: 'in' }
   },
   'world': {
     label: 'World',
     newsdata: { category: 'world', language: 'en' },
+    currents: { category: 'world', language: 'en' },
+    gdelt: { query: 'global OR international OR diplomacy OR summit' },
     newsapi: { endpoint: 'everything', q: 'world OR international OR global', language: 'en' }
   },
   'politics': {
     label: 'Politics',
     newsdata: { category: 'politics', language: 'en' },
+    currents: { category: 'politics', language: 'en' },
+    gdelt: { query: 'politics OR government OR parliament OR election' },
     newsapi: { endpoint: 'everything', q: 'politics OR government OR parliament OR election', language: 'en' }
   },
   'business': {
     label: 'Business',
     newsdata: { category: 'business', language: 'en' },
+    currents: { category: 'business', language: 'en' },
+    gdelt: { query: 'business OR economy OR markets OR finance' },
     newsapi: { endpoint: 'top', category: 'business', language: 'en' }
   },
   'technology': {
     label: 'Technology',
     newsdata: { category: 'technology', language: 'en' },
+    currents: { category: 'technology', language: 'en' },
+    gdelt: { query: 'technology OR software OR computing OR innovation' },
     newsapi: { endpoint: 'top', category: 'technology', language: 'en' }
   },
   'science': {
     label: 'Science',
     newsdata: { category: 'science', language: 'en' },
+    currents: { category: 'science', language: 'en' },
+    gdelt: { query: 'science OR research OR space OR physics OR biology' },
     newsapi: { endpoint: 'top', category: 'science', language: 'en' }
   },
   'artificial-intelligence': {
     label: 'Artificial Intelligence',
     newsdata: { q: '"artificial intelligence" OR "machine learning" OR "generative AI"', category: 'technology', language: 'en' },
+    currents: { keywords: 'artificial intelligence', category: 'technology', language: 'en' },
+    gdelt: { query: '"artificial intelligence" OR "machine learning"' },
     newsapi: { endpoint: 'everything', q: '"artificial intelligence" OR "machine learning" OR "LLM"', language: 'en' }
   },
   'education': {
     label: 'Education',
-    newsdata: { q: 'education OR university OR schools OR students', language: 'en' },
+    newsdata: { category: 'education', language: 'en' },
+    currents: { category: 'academia', language: 'en' },
+    gdelt: { query: 'education OR university OR school OR students' },
     newsapi: { endpoint: 'everything', q: 'education OR university OR academic', language: 'en' }
   },
   'sports': {
     label: 'Sports',
     newsdata: { category: 'sports', language: 'en' },
+    currents: { category: 'sports', language: 'en' },
+    gdelt: { query: 'sports OR cricket OR olympics OR championship' },
     newsapi: { endpoint: 'top', category: 'sports', language: 'en' }
   },
   'entertainment': {
     label: 'Entertainment',
     newsdata: { category: 'entertainment', language: 'en' },
+    currents: { category: 'entertainment', language: 'en' },
+    gdelt: { query: 'cinema OR music OR film OR culture' },
     newsapi: { endpoint: 'top', category: 'entertainment', language: 'en' }
   },
   'health': {
     label: 'Health',
     newsdata: { category: 'health', language: 'en' },
+    currents: { category: 'health', language: 'en' },
+    gdelt: { query: 'health OR medicine OR vaccine OR hospital' },
     newsapi: { endpoint: 'top', category: 'health', language: 'en' }
   },
   'environment': {
     label: 'Environment',
     newsdata: { category: 'environment', language: 'en' },
+    currents: { keywords: 'climate environment', language: 'en' },
+    gdelt: { query: 'climate OR environment OR renewable OR wildlife' },
     newsapi: { endpoint: 'everything', q: 'climate OR environment OR sustainability OR energy', language: 'en' }
   }
 };
 
-const VALID_ACTIONS = new Set(['home', 'category', 'search', 'digest', 'status']);
+const VALID_ACTIONS = new Set(['home', 'news', 'category', 'search', 'digest', 'quiz', 'translate', 'summarize', 'status']);
 const VALID_SORTS = new Set(['publishedAt', 'relevance', 'popularity']);
+const SUPPORTED_TRANSLATE_LANGS = new Set(['en', 'te', 'hi']);
+
+// Kids Mode content safety filter
+const KIDS_BLOCKED_PATTERN = /\b(murder|homicide|killed|killing|massacre|shooting|stabbing|rape|sexual assault|terrorist|terrorism|bombing|airstrike|warfare|suicide|overdose|cartel|torture|beheading|gunman|kidnapping|corpse|deadly crash|bloodshed|porn|explicit)\b/i;
+const KIDS_PREFERRED_CATEGORIES = new Set(['science', 'technology', 'environment', 'education', 'health', 'sports', 'world', 'artificial-intelligence']);
 
 const responseCache = new Map();
 const rateLimitStore = new Map();
 const inFlightDigests = new Map();
+const inFlightSummaries = new Map();
 const lastDigestRefreshByKey = new Map();
 
 /* ==========================================================================
@@ -118,15 +159,11 @@ const lastDigestRefreshByKey = new Map();
    ========================================================================== */
 
 export default async function handler(req, context) {
-  if (req.method !== 'GET') {
-    return jsonResponse({ ok: false, error: 'Method not allowed. Use GET.' }, 405, { 'Cache-Control': 'no-store' });
-  }
-
   const clientIp = context?.ip || req.headers.get('x-nf-client-connection-ip') || req.headers.get('x-forwarded-for') || 'unknown';
   const rateCheck = checkRateLimit(clientIp);
   if (!rateCheck.allowed) {
     return jsonResponse(
-      { ok: false, error: 'Too many requests. Please wait a moment before trying again.' },
+      { ok: false, errorCode: 'RATE_LIMITED', error: 'Too many requests. Please wait a moment before trying again.' },
       429,
       { 'Retry-After': String(rateCheck.retryAfterSec), 'Cache-Control': 'no-store' }
     );
@@ -137,15 +174,51 @@ export default async function handler(req, context) {
   const action = (params.get('action') || 'home').toLowerCase().trim();
 
   if (!VALID_ACTIONS.has(action)) {
-    return jsonResponse({ ok: false, error: 'Invalid action parameter.' }, 400, { 'Cache-Control': 'no-store' });
+    return jsonResponse({ ok: false, errorCode: 'INVALID_ACTION', error: 'Invalid action parameter.' }, 400, { 'Cache-Control': 'no-store' });
+  }
+
+  // POST-capable actions: translate & summarize
+  if (action === 'translate') {
+    if (req.method !== 'POST' && req.method !== 'GET') {
+      return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405, { 'Cache-Control': 'no-store' });
+    }
+    let body = {};
+    if (req.method === 'POST') {
+      body = await req.json().catch(() => null);
+      if (!body) return jsonResponse({ ok: false, errorCode: 'INVALID_BODY', error: 'Invalid JSON body.' }, 400, { 'Cache-Control': 'no-store' });
+    } else {
+      body = {
+        texts: params.get('text') ? [params.get('text')] : [],
+        target: params.get('target') || 'te',
+        source: params.get('source') || ''
+      };
+    }
+    const result = await handleTranslate(body);
+    return jsonResponse(result, result.ok ? 200 : (result.statusCode || 502), { 'Cache-Control': 'no-store' });
+  }
+
+  if (action === 'summarize') {
+    if (req.method !== 'POST') {
+      return jsonResponse({ ok: false, error: 'Method not allowed. Use POST.' }, 405, { 'Cache-Control': 'no-store' });
+    }
+    const body = await req.json().catch(() => null);
+    if (!body) return jsonResponse({ ok: false, errorCode: 'INVALID_BODY', error: 'Invalid JSON body.' }, 400, { 'Cache-Control': 'no-store' });
+    const result = await handleSummarize(body);
+    return jsonResponse(result, result.ok ? 200 : (result.statusCode || 502), { 'Cache-Control': 'no-store' });
+  }
+
+  if (req.method !== 'GET') {
+    return jsonResponse({ ok: false, error: 'Method not allowed. Use GET.' }, 405, { 'Cache-Control': 'no-store' });
   }
 
   if (action === 'status') {
     return jsonResponse(getEngineStatus(), 200, { 'Cache-Control': 'no-store' });
   }
 
+  const kidsMode = params.get('kidsMode') === '1' || params.get('kidsMode') === 'true';
+
   if (action === 'home') {
-    const bundle = await getHomepageBundle();
+    const bundle = await getHomepageBundle(fetch, { kidsMode });
     return jsonResponse(
       bundle,
       bundle.ok ? 200 : 502,
@@ -153,17 +226,17 @@ export default async function handler(req, context) {
     );
   }
 
-  if (action === 'category') {
-    const rawCat = sanitizeSlug(params.get('category') || 'top');
+  if (action === 'news' || action === 'category') {
+    const rawCat = sanitizeSlug(params.get('category') || 'latest');
     if (!CATEGORY_MAP[rawCat]) {
-      return jsonResponse({ ok: false, error: 'Unsupported category.' }, 400, { 'Cache-Control': 'no-store' });
+      return jsonResponse({ ok: false, errorCode: 'INVALID_PARAMETERS', error: 'Unsupported category.' }, 400, { 'Cache-Control': 'no-store' });
     }
     const sortBy = VALID_SORTS.has(params.get('sortBy')) ? params.get('sortBy') : 'publishedAt';
     const page = sanitizePage(params.get('page'));
     const country = sanitizeCode(params.get('country'));
     const language = sanitizeCode(params.get('language')) || CONFIG.DEFAULT_LANGUAGE;
 
-    const result = await getCategoryNews({ category: rawCat, page, sortBy, country, language });
+    const result = await getCategoryNews({ category: rawCat, page, sortBy, country, language, kidsMode });
     return jsonResponse(
       result,
       result.ok ? 200 : 502,
@@ -178,12 +251,12 @@ export default async function handler(req, context) {
     }
     const rawCat = params.get('category') ? sanitizeSlug(params.get('category')) : '';
     if (rawCat && !CATEGORY_MAP[rawCat]) {
-      return jsonResponse({ ok: false, error: 'Unsupported category filter.' }, 400, { 'Cache-Control': 'no-store' });
+      return jsonResponse({ ok: false, errorCode: 'INVALID_PARAMETERS', error: 'Unsupported category filter.' }, 400, { 'Cache-Control': 'no-store' });
     }
     const sortBy = VALID_SORTS.has(params.get('sortBy')) ? params.get('sortBy') : 'publishedAt';
     const page = sanitizePage(params.get('page'));
 
-    const result = await searchNews({ query, category: rawCat, sortBy, page });
+    const result = await searchNews({ query, category: rawCat, sortBy, page, kidsMode });
     return jsonResponse(
       result,
       result.ok ? 200 : 502,
@@ -191,12 +264,12 @@ export default async function handler(req, context) {
     );
   }
 
-  if (action === 'digest') {
+  if (action === 'digest' || action === 'quiz') {
     const dateParam = sanitizeDate(params.get('date')) || getTodayDateUtc();
     const language = sanitizeCode(params.get('language')) || CONFIG.DEFAULT_LANGUAGE;
     const refresh = params.get('refresh') === '1';
 
-    const result = await getDailyDigest({ date: dateParam, language, refresh });
+    const result = await getDailyDigest({ date: dateParam, language, refresh, kidsMode });
     const cacheHeader = (!refresh && result.ok && result.aiAvailable)
       ? 'public, max-age=300, s-maxage=3600, stale-while-revalidate=600'
       : 'no-store';
@@ -213,27 +286,44 @@ export default async function handler(req, context) {
 
 export function getProviderConfig() {
   const newsdataKey = (process.env.NEWSDATA_API_KEY || '').trim();
+  const currentsKey = (process.env.CURRENTS_API_KEY || '').trim();
   const newsapiKey = (process.env.NEWSAPI_API_KEY || '').trim();
   const openaiKey = (process.env.OPENAI_API_KEY || '').trim();
+  const translateKey = (process.env.GOOGLE_TRANSLATE_API_KEY || '').trim();
   const openaiModel = (process.env.OPENAI_MODEL || CONFIG.DEFAULT_OPENAI_MODEL).trim();
 
   const deployContext = (process.env.CONTEXT || 'dev').toLowerCase();
   const newsdataEnabled = (process.env.NEWSDATA_ENABLED || 'true').toLowerCase() !== 'false';
+  const currentsEnabled = (process.env.CURRENTS_ENABLED || 'true').toLowerCase() !== 'false';
+  const gdeltEnabled = (process.env.GDELT_ENABLED || 'true').toLowerCase() !== 'false';
 
-  // NewsAPI free Developer plan must not be active on public production without a licence
   const rawNewsApiEnabled = process.env.NEWSAPI_ENABLED;
   const newsapiEnabled = rawNewsApiEnabled !== undefined
     ? rawNewsApiEnabled.toLowerCase() === 'true'
-    : deployContext === 'dev';
+    : false;
 
-  const rawPriority = (process.env.PROVIDER_PRIORITY || 'newsdata,newsapi').toLowerCase();
+  const rawPriority = (process.env.PROVIDER_PRIORITY || 'newsdata,currents,gdelt,newsapi').toLowerCase();
   const priority = rawPriority.split(',').map((p) => p.trim()).filter(Boolean);
 
   return {
-    keys: { newsdata: newsdataKey, newsapi: newsapiKey, openai: openaiKey },
-    enabled: { newsdata: newsdataEnabled, newsapi: newsapiEnabled, openai: Boolean(openaiKey) },
+    keys: {
+      newsdata: newsdataKey,
+      currents: currentsKey,
+      gdelt: 'public',
+      newsapi: newsapiKey,
+      openai: openaiKey,
+      translate: translateKey
+    },
+    enabled: {
+      newsdata: newsdataEnabled && Boolean(newsdataKey),
+      currents: currentsEnabled && Boolean(currentsKey),
+      gdelt: gdeltEnabled,
+      newsapi: newsapiEnabled && Boolean(newsapiKey),
+      openai: Boolean(openaiKey),
+      translate: Boolean(translateKey)
+    },
     openaiModel,
-    priority: priority.length > 0 ? priority : ['newsdata', 'newsapi'],
+    priority: priority.length > 0 ? priority : ['newsdata', 'currents', 'gdelt'],
     context: deployContext
   };
 }
@@ -244,8 +334,11 @@ export function getEngineStatus() {
     ok: true,
     providers: {
       newsdata: { configured: Boolean(cfg.keys.newsdata), enabled: cfg.enabled.newsdata },
+      currents: { configured: Boolean(cfg.keys.currents), enabled: cfg.enabled.currents },
+      gdelt: { configured: true, enabled: cfg.enabled.gdelt },
       newsapi: { configured: Boolean(cfg.keys.newsapi), enabled: cfg.enabled.newsapi },
-      openai: { configured: Boolean(cfg.keys.openai), model: cfg.openaiModel }
+      openai: { configured: Boolean(cfg.keys.openai), model: cfg.openaiModel },
+      translate: { configured: Boolean(cfg.keys.translate), languages: ['en', 'te', 'hi'] }
     },
     priority: cfg.priority,
     context: cfg.context,
@@ -254,12 +347,297 @@ export function getEngineStatus() {
 }
 
 /* ==========================================================================
+   GOOGLE CLOUD TRANSLATION BASIC API V2
+   ========================================================================== */
+
+export async function handleTranslate(body, fetchImpl = fetch) {
+  const target = String(body?.target || '').toLowerCase().trim();
+  if (!SUPPORTED_TRANSLATE_LANGS.has(target)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorCode: 'INVALID_PARAMETERS',
+      error: 'Target language must be one of: en, te, hi.'
+    };
+  }
+
+  const rawTexts = Array.isArray(body?.texts) ? body.texts : [];
+  if (rawTexts.length === 0 || rawTexts.length > 20) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorCode: 'INVALID_PARAMETERS',
+      error: 'Provide between 1 and 20 text items to translate.'
+    };
+  }
+
+  const texts = rawTexts.map((t) => String(t || '').trim().slice(0, 1200));
+  const totalChars = texts.reduce((sum, t) => sum + t.length, 0);
+  if (totalChars === 0) {
+    return { ok: true, target, translations: texts, attribution: 'Translated by Google', fromCache: true };
+  }
+  if (totalChars > 6000) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorCode: 'INPUT_TOO_LARGE',
+      error: 'Translation input exceeds maximum allowed size.'
+    };
+  }
+
+  if (target === 'en' && body?.source === 'en') {
+    return { ok: true, target, translations: texts, attribution: null, fromCache: true };
+  }
+
+  const cacheHash = crypto.createHash('sha256').update(`${target}:${texts.join('\u0000')}`).digest('hex').slice(0, 24);
+  const cacheKey = `tr_${target}_${cacheHash}`;
+  const cached = getCache(cacheKey);
+  if (cached) {
+    return { ...cached, fromCache: true };
+  }
+
+  const cfg = getProviderConfig();
+  if (!cfg.keys.translate) {
+    return {
+      ok: false,
+      statusCode: 503,
+      errorCode: 'TRANSLATE_NOT_CONFIGURED',
+      error: 'Google Cloud Translation API key is not configured on the server (GOOGLE_TRANSLATE_API_KEY).'
+    };
+  }
+
+  try {
+    const endpoint = `${CONFIG.GOOGLE_TRANSLATE_ENDPOINT}?key=${encodeURIComponent(cfg.keys.translate)}`;
+    const payload = { q: texts, target, format: 'text' };
+    if (body?.source && SUPPORTED_TRANSLATE_LANGS.has(String(body.source).toLowerCase())) {
+      payload.source = String(body.source).toLowerCase();
+    }
+
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(CONFIG.REQUEST_TIMEOUT_MS)
+    });
+
+    const data = await res.json().catch(() => null);
+
+    if (res.status === 401 || res.status === 403) {
+      console.error('[translate] auth_failed', { status: res.status });
+      return { ok: false, statusCode: res.status, errorCode: 'INVALID_API_KEY', error: 'Google Translation API key is invalid or unauthorized.' };
+    }
+    if (res.status === 429) {
+      console.error('[translate] quota_exhausted', { status: res.status });
+      return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'Google Translation quota or rate limit exceeded.' };
+    }
+    if (!res.ok || !Array.isArray(data?.data?.translations)) {
+      const msg = data?.error?.message || `Google Translation HTTP ${res.status} error.`;
+      console.error('[translate] provider_error', { status: res.status, msg });
+      return { ok: false, statusCode: res.status || 502, errorCode: 'PROVIDER_UNAVAILABLE', error: msg };
+    }
+
+    const translations = data.data.translations.map((item) => decodeHtmlEntities(item.translatedText || ''));
+    const result = {
+      ok: true,
+      target,
+      translations,
+      attribution: 'Translated by Google',
+      fromCache: false
+    };
+
+    setCache(cacheKey, result, CONFIG.CACHE_TTL_TRANSLATE_MS);
+    return result;
+  } catch (err) {
+    const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+    console.error('[translate] network_failure', { message: err.message });
+    return {
+      ok: false,
+      statusCode: 504,
+      errorCode: 'NETWORK_FAILURE',
+      error: isTimeout ? 'Translation request timed out.' : 'Network error contacting Google Translation API.'
+    };
+  }
+}
+
+/* ==========================================================================
+   OPENAI ON-DEMAND ARTICLE SUMMARIZATION
+   ========================================================================== */
+
+const SUMMARY_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['whatHappened', 'whyItMatters', 'keyPoints', 'remember', 'insufficientSource'],
+  properties: {
+    whatHappened: { type: 'string' },
+    whyItMatters: { type: 'string' },
+    keyPoints: {
+      type: 'array',
+      items: { type: 'string' }
+    },
+    remember: { type: 'string' },
+    insufficientSource: { type: 'boolean' }
+  }
+};
+
+export async function handleSummarize(body, fetchImpl = fetch) {
+  const headline = cleanText(body?.headline || '').slice(0, 240);
+  const description = cleanText(body?.description || '').slice(0, 700);
+  const publisher = cleanText(body?.publisher || 'Unknown Source').slice(0, 100);
+  const publishedAt = cleanText(body?.publishedAt || '');
+  const category = cleanText(body?.category || 'general');
+  const url = cleanText(body?.url || '');
+  const kidsMode = Boolean(body?.kidsMode);
+  const id = String(body?.id || buildArticleId('sum', url || headline)).replace(/[^a-zA-Z0-9_-]/g, '');
+
+  if (!headline) {
+    return { ok: false, statusCode: 400, errorCode: 'INVALID_PARAMETERS', error: 'Article headline is required.' };
+  }
+
+  // Respect Guardian licensing restriction
+  if (/theguardian\.com/i.test(url) || /guardian/i.test(publisher)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      errorCode: 'SOURCE_RESTRICTED',
+      error: 'AI summarization is disabled for Guardian content per licensing policy. Read the original article directly.'
+    };
+  }
+
+  const cacheKey = `sum_${id}_${kidsMode ? 'kids' : 'std'}`;
+  const cached = getCache(cacheKey);
+  if (cached) {
+    return { ...cached, fromCache: true };
+  }
+
+  if (inFlightSummaries.has(cacheKey)) {
+    return inFlightSummaries.get(cacheKey);
+  }
+
+  const cfg = getProviderConfig();
+  if (!cfg.keys.openai) {
+    return {
+      ok: false,
+      statusCode: 503,
+      errorCode: 'OPENAI_NOT_CONFIGURED',
+      error: 'OpenAI API key is not configured on the server (OPENAI_API_KEY).'
+    };
+  }
+
+  const job = (async () => {
+    const toneInstruction = kidsMode
+      ? 'Write for curious students aged 9-14 using very simple words, short sentences, and a friendly educational tone.'
+      : 'Write in clear, simple English with no unnecessary technical jargon.';
+
+    const instructions = [
+      'You are an accurate news summarizer for NEWSHIVE.',
+      toneInstruction,
+      'Create a compact 40-60 word summary containing:',
+      '- whatHappened: 1 concise sentence.',
+      '- whyItMatters: 1 concise sentence.',
+      '- keyPoints: exactly 3 short bullet points grounded strictly in the provided headline and description.',
+      '- remember: 1 short takeaway sentence.',
+      'STRICT FACTUALITY:',
+      'Never invent numbers, quotes, people, dates, or causes not present in the source.',
+      'If the source description is empty or too short to explain details, set insufficientSource to true and summarize only what the headline states.'
+    ].join('\n');
+
+    const inputPayload = JSON.stringify({ headline, description, publisher, publishedAt, category, url });
+
+    try {
+      const res = await fetchImpl(CONFIG.OPENAI_RESPONSES_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${cfg.keys.openai}`
+        },
+        body: JSON.stringify({
+          model: cfg.openaiModel,
+          instructions,
+          input: inputPayload,
+          max_output_tokens: 450,
+          text: {
+            format: {
+              type: 'json_schema',
+              name: 'newshive_article_summary',
+              strict: true,
+              schema: SUMMARY_JSON_SCHEMA
+            }
+          }
+        }),
+        signal: AbortSignal.timeout(CONFIG.OPENAI_TIMEOUT_MS)
+      });
+
+      const data = await res.json().catch(() => null);
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, statusCode: res.status, errorCode: 'INVALID_API_KEY', error: 'OpenAI authentication failed.' };
+      }
+      if (res.status === 429) {
+        return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'OpenAI rate limit or credit quota exceeded.' };
+      }
+      if (!res.ok || !data || data.status === 'incomplete') {
+        return { ok: false, statusCode: res.status || 502, errorCode: 'PROVIDER_UNAVAILABLE', error: data?.error?.message || 'OpenAI summarization failed.' };
+      }
+
+      const extracted = extractResponsesText(data);
+      if (extracted.refusal || !extracted.text) {
+        return { ok: false, statusCode: 502, errorCode: 'MALFORMED_RESPONSE', error: extracted.refusal || 'Empty summary from OpenAI.' };
+      }
+
+      const parsed = JSON.parse(extracted.text);
+      const summary = {
+        whatHappened: cleanText(parsed.whatHappened),
+        whyItMatters: cleanText(parsed.whyItMatters),
+        keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.map(cleanText).filter(Boolean).slice(0, 3) : [],
+        remember: cleanText(parsed.remember),
+        insufficientSource: Boolean(parsed.insufficientSource)
+      };
+
+      const result = { ok: true, id, summary, isAiSummary: true, kidsMode, fromCache: false };
+      setCache(cacheKey, result, CONFIG.CACHE_TTL_SUMMARY_MS);
+      return result;
+    } catch (err) {
+      const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+      return {
+        ok: false,
+        statusCode: 504,
+        errorCode: 'NETWORK_FAILURE',
+        error: isTimeout ? 'Summarization timed out.' : `OpenAI request failed: ${err.message}`
+      };
+    }
+  })().finally(() => {
+    inFlightSummaries.delete(cacheKey);
+  });
+
+  inFlightSummaries.set(cacheKey, job);
+  return job;
+}
+
+/* ==========================================================================
+   KIDS MODE CONTENT FILTERING
+   ========================================================================== */
+
+export function filterKidsFriendlyArticles(articles) {
+  if (!Array.isArray(articles)) return [];
+  return articles.filter((art) => {
+    if (!art || !art.headline) return false;
+    const text = `${art.headline} ${art.description || ''}`;
+    if (KIDS_BLOCKED_PATTERN.test(text)) return false;
+    return true;
+  }).sort((a, b) => {
+    const aPref = KIDS_PREFERRED_CATEGORIES.has((a.category || '').toLowerCase()) ? 1 : 0;
+    const bPref = KIDS_PREFERRED_CATEGORIES.has((b.category || '').toLowerCase()) ? 1 : 0;
+    if (bPref !== aPref) return bPref - aPref;
+    return new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime();
+  });
+}
+
+/* ==========================================================================
    DAILY 5 DIGEST + GK + GOOD NEWS + QUIZ ENGINE
    ========================================================================== */
 
-export async function getDailyDigest({ date, language = 'en', refresh = false }, fetchImpl = fetch) {
+export async function getDailyDigest({ date, language = 'en', refresh = false, kidsMode = false }, fetchImpl = fetch) {
   const digestDate = sanitizeDate(date) || getTodayDateUtc();
-  const cacheKey = `digest_${digestDate}_${language}`;
+  const cacheKey = `digest_${digestDate}_${language}_${kidsMode ? 'kids' : 'std'}`;
 
   if (!refresh) {
     const cached = getCache(cacheKey);
@@ -281,12 +659,11 @@ export async function getDailyDigest({ date, language = 'en', refresh = false },
     }
   }
 
-  // Coalesce concurrent requests for the same day's digest
   if (inFlightDigests.has(cacheKey)) {
     return inFlightDigests.get(cacheKey);
   }
 
-  const jobPromise = buildDailyDigestPipeline(digestDate, language, cacheKey, refresh, fetchImpl)
+  const jobPromise = buildDailyDigestPipeline(digestDate, language, cacheKey, refresh, kidsMode, fetchImpl)
     .finally(() => {
       inFlightDigests.delete(cacheKey);
     });
@@ -295,34 +672,25 @@ export async function getDailyDigest({ date, language = 'en', refresh = false },
   return jobPromise;
 }
 
-async function buildDailyDigestPipeline(digestDate, language, cacheKey, refresh, fetchImpl) {
-  // Fetch candidate articles across priority categories while conserving daily API credits:
-  // Request 1: Science, Technology, Health, Environment, Education, World (comma-separated in NewsData.io)
-  // Request 2: India national news
-  const [globalRes, indiaRes] = await Promise.all([
-    fetchDigestCandidates(
-      {
-        category: 'science,technology,health,environment,education,world',
-        language
-      },
-      { category: 'world', language },
-      fetchImpl
-    ),
-    fetchDigestCandidates(
-      { country: 'in', language },
-      { category: 'india', language },
-      fetchImpl
-    )
+async function buildDailyDigestPipeline(digestDate, language, cacheKey, refresh, kidsMode, fetchImpl) {
+  const [stemRes, worldRes, indiaRes] = await Promise.all([
+    fetchDigestCandidates({ category: 'science,technology,health,environment,education', language: 'en' }, { category: 'science', language: 'en' }, fetchImpl),
+    fetchDigestCandidates({ category: 'world', language: 'en' }, { category: 'world', language: 'en' }, fetchImpl),
+    fetchDigestCandidates({ country: 'in', language: 'en' }, { category: 'india', language: 'en' }, fetchImpl)
   ]);
 
   let combined = [];
   let providerUsed = null;
   let fallbackTriggered = false;
 
-  if (globalRes.ok) {
-    combined = combined.concat(globalRes.articles);
-    providerUsed = globalRes.providerUsed;
-    fallbackTriggered = globalRes.fallbackTriggered;
+  if (stemRes.ok) {
+    combined = combined.concat(stemRes.articles);
+    providerUsed = stemRes.providerUsed;
+    fallbackTriggered = stemRes.fallbackTriggered;
+  }
+  if (worldRes.ok) {
+    combined = combined.concat(worldRes.articles);
+    if (!providerUsed) providerUsed = worldRes.providerUsed;
   }
   if (indiaRes.ok) {
     combined = combined.concat(indiaRes.articles);
@@ -332,27 +700,34 @@ async function buildDailyDigestPipeline(digestDate, language, cacheKey, refresh,
   combined = deduplicateArticles(combined);
   combined = sortArticles(combined, 'publishedAt');
 
-  if (combined.length === 0) {
+  // Exclude Guardian & non-AI-eligible discovery-only items from OpenAI digest input
+  let aiEligiblePool = combined.filter((a) => a.aiEligible !== false && !/theguardian\.com/i.test(a.url));
+  if (kidsMode) {
+    aiEligiblePool = filterKidsFriendlyArticles(aiEligiblePool);
+  }
+
+  if (aiEligiblePool.length === 0) {
     return {
       ok: false,
-      error: globalRes.error || indiaRes.error || 'Unable to retrieve today’s news articles from providers.',
+      error: stemRes.error || worldRes.error || indiaRes.error || 'Unable to retrieve eligible news articles for today’s digest.',
+      errorCode: stemRes.errorCode || worldRes.errorCode || indiaRes.errorCode || 'PROVIDER_UNAVAILABLE',
       digestDate
     };
   }
 
-  // Bound input articles sent to OpenAI (up to 12 diverse candidates)
-  const candidates = selectDiverseCandidates(combined, 12);
+  const candidates = selectDiverseCandidates(aiEligiblePool, 12);
   const cfg = getProviderConfig();
 
   if (!cfg.keys.openai) {
     return {
       ok: true,
       digestDate,
+      kidsMode,
       generatedAt: new Date().toISOString(),
       providerUsed,
       fallbackTriggered,
       aiAvailable: false,
-      aiError: 'OpenAI API key is not configured on the server. Add OPENAI_API_KEY in Netlify Environment Variables to enable Daily 5 explanations, Knowledge Corner, and the Daily Quiz.',
+      aiError: 'OpenAI API key is not configured on the server.',
       fallbackArticles: candidates.slice(0, 5),
       readingTimeMinutes: 0,
       stories: [],
@@ -362,12 +737,13 @@ async function buildDailyDigestPipeline(digestDate, language, cacheKey, refresh,
     };
   }
 
-  const aiResult = await generateDigestWithOpenAI(cfg.keys.openai, cfg.openaiModel, digestDate, candidates, fetchImpl);
+  const aiResult = await generateDigestWithOpenAI(cfg.keys.openai, cfg.openaiModel, digestDate, candidates, kidsMode, fetchImpl);
 
   if (!aiResult.ok) {
     return {
       ok: true,
       digestDate,
+      kidsMode,
       generatedAt: new Date().toISOString(),
       providerUsed,
       fallbackTriggered,
@@ -387,6 +763,7 @@ async function buildDailyDigestPipeline(digestDate, language, cacheKey, refresh,
   const payload = {
     ok: true,
     digestDate: validated.digestDate,
+    kidsMode,
     generatedAt: new Date().toISOString(),
     providerUsed,
     fallbackTriggered,
@@ -416,16 +793,22 @@ async function fetchDigestCandidates(newsdataCustom, fallbackOptions, fetchImpl)
   if (activeProviders.length === 0) {
     return {
       ok: false,
+      errorCode: 'NO_PROVIDER_CONFIGURED',
       error: 'No active news providers configured. Set NEWSDATA_API_KEY in Netlify environment variables.'
     };
   }
 
   const errors = [];
+  let lastCode = 'PROVIDER_UNAVAILABLE';
   for (let i = 0; i < activeProviders.length; i++) {
     const provider = activeProviders[i];
     let res;
     if (provider === 'newsdata') {
       res = await fetchFromNewsDataRaw(cfg.keys.newsdata, newsdataCustom, fetchImpl);
+    } else if (provider === 'currents') {
+      res = await fetchFromCurrents(cfg.keys.currents, fallbackOptions, fetchImpl);
+    } else if (provider === 'gdelt') {
+      res = await fetchFromGdelt(fallbackOptions, fetchImpl);
     } else if (provider === 'newsapi') {
       res = await fetchFromNewsAPI(cfg.keys.newsapi, fallbackOptions, fetchImpl);
     } else {
@@ -440,10 +823,11 @@ async function fetchDigestCandidates(newsdataCustom, fallbackOptions, fetchImpl)
         fallbackTriggered: i > 0
       };
     }
+    lastCode = res.errorCode || lastCode;
     errors.push(res.error);
   }
 
-  return { ok: false, error: errors.join(' | ') };
+  return { ok: false, errorCode: lastCode, error: errors.join(' | ') };
 }
 
 function selectDiverseCandidates(articles, limit) {
@@ -451,7 +835,6 @@ function selectDiverseCandidates(articles, limit) {
   const seenIds = new Set();
   const categoryCounts = {};
 
-  // First pass: pick up to 2 per category for strong diversity
   for (const art of articles) {
     const cat = (art.category || 'general').toLowerCase();
     if ((categoryCounts[cat] || 0) < 2) {
@@ -462,7 +845,6 @@ function selectDiverseCandidates(articles, limit) {
     }
   }
 
-  // Second pass: fill remaining slots
   for (const art of articles) {
     if (!seenIds.has(art.id)) {
       picked.push(art);
@@ -488,17 +870,9 @@ const DIGEST_JSON_SCHEMA = {
         type: 'object',
         additionalProperties: false,
         required: [
-          'sourceArticleId',
-          'topicCategory',
-          'whatHappened',
-          'whyItHappened',
-          'whyItMatters',
-          'whoIsAffected',
-          'whatToUnderstand',
-          'importantFacts',
-          'keyTerm',
-          'isPositiveDevelopment',
-          'positiveHighlight'
+          'sourceArticleId', 'topicCategory', 'whatHappened', 'whyItHappened',
+          'whyItMatters', 'whoIsAffected', 'whatToUnderstand', 'importantFacts',
+          'keyTerm', 'isPositiveDevelopment', 'positiveHighlight'
         ],
         properties: {
           sourceArticleId: { type: 'string' },
@@ -508,18 +882,12 @@ const DIGEST_JSON_SCHEMA = {
           whyItMatters: { type: 'string' },
           whoIsAffected: { type: 'string' },
           whatToUnderstand: { type: 'string' },
-          importantFacts: {
-            type: 'array',
-            items: { type: 'string' }
-          },
+          importantFacts: { type: 'array', items: { type: 'string' } },
           keyTerm: {
             type: ['object', 'null'],
             additionalProperties: false,
             required: ['term', 'definition'],
-            properties: {
-              term: { type: 'string' },
-              definition: { type: 'string' }
-            }
+            properties: { term: { type: 'string' }, definition: { type: 'string' } }
           },
           isPositiveDevelopment: { type: 'boolean' },
           positiveHighlight: { type: ['string', 'null'] }
@@ -550,10 +918,7 @@ const DIGEST_JSON_SCHEMA = {
         required: ['question', 'options', 'correctIndex', 'explanation', 'sourceArticleId'],
         properties: {
           question: { type: 'string' },
-          options: {
-            type: 'array',
-            items: { type: 'string' }
-          },
+          options: { type: 'array', items: { type: 'string' } },
           correctIndex: { type: 'integer' },
           explanation: { type: 'string' },
           sourceArticleId: { type: 'string' }
@@ -563,7 +928,7 @@ const DIGEST_JSON_SCHEMA = {
   }
 };
 
-async function generateDigestWithOpenAI(apiKey, model, digestDate, candidates, fetchImpl) {
+async function generateDigestWithOpenAI(apiKey, model, digestDate, candidates, kidsMode, fetchImpl) {
   const targetStoryCount = Math.min(5, candidates.length);
 
   const boundedArticles = candidates.map((a) => ({
@@ -576,24 +941,22 @@ async function generateDigestWithOpenAI(apiKey, model, digestDate, candidates, f
     url: a.url
   }));
 
+  const audienceNote = kidsMode
+    ? 'AUDIENCE: Curious students aged 9-14 (Kids Mode). Use short sentences, very easy vocabulary, friendly examples, and exclude frightening or violent topics.'
+    : 'AUDIENCE: Students and general readers seeking clear 5-minute daily understanding.';
+
   const instructions = [
-    'You are the educational editor for NEWSHIVE ("The World. Without the Noise."), writing a 5-minute daily digest for students and general readers.',
+    'You are the educational editor for NEWSHIVE ("The World. Without the Noise.").',
+    audienceNote,
     'STRICT FACTUALITY RULES:',
     '1. Base all news stories and quiz questions ONLY on the provided source articles. NEVER invent events, statistics, quotes, people, organizations, dates, or URLs.',
     '2. Every story and quiz item MUST reference an exact "id" from the provided articles in "sourceArticleId".',
-    '3. If a source description does not explain why something happened, set "whyItHappened" to null or explicitly state that the source excerpt does not specify the cause.',
-    '4. Select up to ' + targetStoryCount + ' stories prioritizing public importance, educational value, category diversity (Science, Technology, Health, Environment, Education, World, India), and timeliness.',
-    '5. Write in clear, simple English with short sentences. Define technical terms simply.',
-    '6. Set "isPositiveDevelopment" to true ONLY when the reporting genuinely describes verified progress (scientific discovery, medical advance, environmental improvement, educational milestone, etc.). Never force positivity.',
-    '7. Provide 5 accurate Knowledge Corner GK facts related to Science, Technology, Space, Environment, Geography, History, Health, or Education. Link "sourceArticleId" when grounded in one of the provided articles, or null for established general knowledge. Never invent unverified scientific claims.',
-    '8. Provide 5 multiple-choice quiz questions strictly based on the selected digest stories, each with EXACTLY 4 distinct answer options and "correctIndex" between 0 and 3.'
+    '3. If a source description does not explain why something happened, set "whyItHappened" to null.',
+    `4. Select up to ${targetStoryCount} stories prioritizing public importance, educational value, category diversity, and timeliness.`,
+    '5. Set "isPositiveDevelopment" to true ONLY when the reporting genuinely describes verified progress.',
+    '6. Provide 5 accurate Knowledge Corner GK facts (Science, Space, Environment, Tech, Geography, History, Health, Education).',
+    '7. Provide 5 multiple-choice quiz questions based on the selected digest stories, each with EXACTLY 4 distinct options and "correctIndex" 0..3.'
   ].join('\n');
-
-  const inputPayload = JSON.stringify({
-    digestDate,
-    targetStoryCount,
-    sourceArticles: boundedArticles
-  });
 
   try {
     const res = await fetchImpl(CONFIG.OPENAI_RESPONSES_ENDPOINT, {
@@ -605,7 +968,7 @@ async function generateDigestWithOpenAI(apiKey, model, digestDate, candidates, f
       body: JSON.stringify({
         model,
         instructions,
-        input: inputPayload,
+        input: JSON.stringify({ digestDate, targetStoryCount, sourceArticles: boundedArticles }),
         max_output_tokens: 4500,
         text: {
           format: {
@@ -620,40 +983,19 @@ async function generateDigestWithOpenAI(apiKey, model, digestDate, candidates, f
     });
 
     const data = await res.json().catch(() => null);
-
-    if (res.status === 401 || res.status === 403) {
-      return { ok: false, error: 'OpenAI authentication failed. Check OPENAI_API_KEY in Netlify Environment Variables.' };
-    }
-    if (res.status === 429) {
-      return { ok: false, error: 'OpenAI rate limit or credit quota exceeded.' };
-    }
-    if (res.status === 400 || res.status === 404) {
-      return { ok: false, error: data?.error?.message || 'OpenAI request or model configuration is invalid.' };
-    }
-    if (!res.ok || !data) {
+    if (res.status === 401 || res.status === 403) return { ok: false, error: 'OpenAI authentication failed.' };
+    if (res.status === 429) return { ok: false, error: 'OpenAI rate limit or credit quota exceeded.' };
+    if (!res.ok || !data || data.status === 'incomplete') {
       return { ok: false, error: data?.error?.message || `OpenAI API returned HTTP ${res.status}.` };
-    }
-    if (data.status === 'incomplete') {
-      return { ok: false, error: 'OpenAI response was incomplete before finishing the digest.' };
     }
 
     const extracted = extractResponsesText(data);
-    if (extracted.refusal) {
-      return { ok: false, error: `OpenAI declined to process the content: ${extracted.refusal}` };
-    }
-    if (!extracted.text) {
-      return { ok: false, error: 'OpenAI returned an empty digest response.' };
-    }
+    if (extracted.refusal) return { ok: false, error: `OpenAI declined: ${extracted.refusal}` };
+    if (!extracted.text) return { ok: false, error: 'OpenAI returned an empty digest response.' };
 
-    const parsed = JSON.parse(extracted.text);
-    return { ok: true, data: parsed };
+    return { ok: true, data: JSON.parse(extracted.text) };
   } catch (err) {
-    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
-      return { ok: false, error: 'OpenAI digest generation timed out.' };
-    }
-    if (err instanceof SyntaxError) {
-      return { ok: false, error: 'OpenAI returned invalid JSON for the daily digest.' };
-    }
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') return { ok: false, error: 'OpenAI digest generation timed out.' };
     return { ok: false, error: `OpenAI request failed: ${err.message}` };
   }
 }
@@ -662,18 +1004,13 @@ function extractResponsesText(data) {
   if (typeof data.output_text === 'string' && data.output_text.trim()) {
     return { text: data.output_text, refusal: null };
   }
-
   let text = '';
   if (Array.isArray(data.output)) {
     for (const item of data.output) {
       if (item?.type === 'message' && Array.isArray(item.content)) {
         for (const part of item.content) {
-          if (part?.type === 'refusal') {
-            return { text: '', refusal: part.refusal || 'Content refusal' };
-          }
-          if (part?.type === 'output_text' && typeof part.text === 'string') {
-            text += part.text;
-          }
+          if (part?.type === 'refusal') return { text: '', refusal: part.refusal || 'Content refusal' };
+          if (part?.type === 'output_text' && typeof part.text === 'string') text += part.text;
         }
       }
     }
@@ -681,17 +1018,12 @@ function extractResponsesText(data) {
   return { text, refusal: null };
 }
 
-/**
- * Validates all AI outputs and strictly grounds every story, GK source link,
- * Good News item, and Quiz question against the fetched articles.
- */
 export function validateAndGroundDigest(aiData, candidates, digestDate) {
   const articleMap = new Map(candidates.map((a) => [a.id, a]));
   const usedStoryIds = new Set();
   const stories = [];
 
-  const rawStories = Array.isArray(aiData?.stories) ? aiData.stories : [];
-  for (const s of rawStories) {
+  for (const s of (Array.isArray(aiData?.stories) ? aiData.stories : [])) {
     if (stories.length >= 5) break;
     const real = articleMap.get(s?.sourceArticleId);
     if (!real || usedStoryIds.has(real.id)) continue;
@@ -714,10 +1046,8 @@ export function validateAndGroundDigest(aiData, candidates, digestDate) {
         whyItMatters: cleanText(s.whyItMatters),
         whoIsAffected: cleanText(s.whoIsAffected),
         whatToUnderstand: cleanText(s.whatToUnderstand),
-        importantFacts: Array.isArray(s.importantFacts)
-          ? s.importantFacts.map(cleanText).filter(Boolean).slice(0, 4)
-          : [],
-        keyTerm: (s.keyTerm && s.keyTerm.term && s.keyTerm.definition)
+        importantFacts: Array.isArray(s.importantFacts) ? s.importantFacts.map(cleanText).filter(Boolean).slice(0, 4) : [],
+        keyTerm: (s.keyTerm?.term && s.keyTerm?.definition)
           ? { term: cleanText(s.keyTerm.term), definition: cleanText(s.keyTerm.definition) }
           : null
       },
@@ -726,26 +1056,21 @@ export function validateAndGroundDigest(aiData, candidates, digestDate) {
     });
   }
 
-  // Good News strictly derived from verified positive stories
-  const goodNews = stories
-    .filter((st) => st.isPositiveDevelopment)
-    .map((st) => ({
-      id: `good_${st.id}`,
-      storyId: st.id,
-      headline: st.headline,
-      category: st.category,
-      highlight: st.positiveHighlight || st.explanation.whyItMatters,
-      publisher: st.publisher,
-      publishedAt: st.publishedAt,
-      url: st.url,
-      imageUrl: st.imageUrl
-    }));
+  const goodNews = stories.filter((st) => st.isPositiveDevelopment).map((st) => ({
+    id: `good_${st.id}`,
+    storyId: st.id,
+    headline: st.headline,
+    category: st.category,
+    highlight: st.positiveHighlight || st.explanation.whyItMatters,
+    publisher: st.publisher,
+    publishedAt: st.publishedAt,
+    url: st.url,
+    imageUrl: st.imageUrl
+  }));
 
-  // Knowledge Corner GK facts (up to 5, with optional verified source article reference)
-  const rawGk = Array.isArray(aiData?.gkFacts) ? aiData.gkFacts : [];
   const gkFacts = [];
-  for (let i = 0; i < rawGk.length && gkFacts.length < 5; i++) {
-    const f = rawGk[i];
+  for (let i = 0; i < (Array.isArray(aiData?.gkFacts) ? aiData.gkFacts : []).length && gkFacts.length < 5; i++) {
+    const f = aiData.gkFacts[i];
     if (!f?.title || !f?.fact || !f?.easyExplanation) continue;
     const linked = f.sourceArticleId ? articleMap.get(f.sourceArticleId) : null;
     gkFacts.push({
@@ -761,11 +1086,9 @@ export function validateAndGroundDigest(aiData, candidates, digestDate) {
     });
   }
 
-  // Quiz validation: strictly 4 options, valid correctIndex (0..3), valid sourceArticleId
-  const rawQuiz = Array.isArray(aiData?.quiz) ? aiData.quiz : [];
   const quiz = [];
-  for (let i = 0; i < rawQuiz.length && quiz.length < 5; i++) {
-    const q = rawQuiz[i];
+  for (let i = 0; i < (Array.isArray(aiData?.quiz) ? aiData.quiz : []).length && quiz.length < 5; i++) {
+    const q = aiData.quiz[i];
     if (!q?.question || !Array.isArray(q.options) || q.options.length !== 4) continue;
     const cleanOpts = q.options.map(cleanText);
     if (cleanOpts.some((o) => !o)) continue;
@@ -784,26 +1107,14 @@ export function validateAndGroundDigest(aiData, candidates, digestDate) {
     });
   }
 
-  // Calculate actual reading time from word count (~185 words/min)
   const wordParts = [];
-  stories.forEach((st) => {
-    wordParts.push(
-      st.headline,
-      st.explanation.whatHappened,
-      st.explanation.whyItHappened || '',
-      st.explanation.whyItMatters,
-      st.explanation.whoIsAffected,
-      st.explanation.whatToUnderstand,
-      st.explanation.importantFacts.join(' ')
-    );
-  });
-  gkFacts.forEach((g) => wordParts.push(g.title, g.fact, g.easyExplanation, g.whyItMatters));
+  stories.forEach((st) => wordParts.push(st.headline, st.explanation.whatHappened, st.explanation.whyItMatters, st.explanation.whatToUnderstand));
+  gkFacts.forEach((g) => wordParts.push(g.title, g.fact, g.easyExplanation));
   const totalWords = wordParts.join(' ').trim().split(/\s+/).filter(Boolean).length;
-  const readingTimeMinutes = Math.max(1, Math.round(totalWords / 185));
 
   return {
     digestDate,
-    readingTimeMinutes,
+    readingTimeMinutes: Math.max(1, Math.round(totalWords / 185)),
     stories,
     gkFacts,
     quiz,
@@ -812,28 +1123,29 @@ export function validateAndGroundDigest(aiData, candidates, digestDate) {
 }
 
 /* ==========================================================================
-   REGULAR NEWS ENDPOINTS
+   REGULAR NEWS ENDPOINTS & MULTI-PROVIDER ORCHESTRATION
    ========================================================================== */
 
-export async function getHomepageBundle(fetchImpl = fetch) {
-  const cacheKey = 'home_bundle_v2';
+export async function getHomepageBundle(fetchImpl = fetch, { kidsMode = false } = {}) {
+  const cacheKey = `home_bundle_v3_${kidsMode ? 'kids' : 'std'}`;
   const cached = getCache(cacheKey);
   if (cached) return { ...cached, fromCache: true };
 
-  const topRes = await fetchWithFallback({ category: 'top' }, fetchImpl);
+  const topRes = await fetchWithFallback({ category: 'top', kidsMode }, fetchImpl);
   if (!topRes.ok) {
-    return { ok: false, error: topRes.error, providerErrors: topRes.providerErrors };
+    return { ok: false, error: topRes.error, errorCode: topRes.errorCode, providerErrors: topRes.providerErrors };
   }
 
   const [indiaRes, worldRes, businessRes, techRes] = await Promise.all([
-    fetchWithFallback({ category: 'india' }, fetchImpl),
-    fetchWithFallback({ category: 'world' }, fetchImpl),
-    fetchWithFallback({ category: 'business' }, fetchImpl),
-    fetchWithFallback({ category: 'technology' }, fetchImpl)
+    fetchWithFallback({ category: 'india', kidsMode }, fetchImpl),
+    fetchWithFallback({ category: 'world', kidsMode }, fetchImpl),
+    fetchWithFallback({ category: 'business', kidsMode }, fetchImpl),
+    fetchWithFallback({ category: 'technology', kidsMode }, fetchImpl)
   ]);
 
   const bundle = {
     ok: true,
+    kidsMode,
     providerUsed: topRes.providerUsed,
     fallbackTriggered: topRes.fallbackTriggered,
     topStories: topRes.articles,
@@ -853,7 +1165,8 @@ export async function getHomepageBundle(fetchImpl = fetch) {
 }
 
 export async function getCategoryNews(options, fetchImpl = fetch) {
-  const cacheKey = `cat_${options.category}_${options.page || '1'}_${options.sortBy}_${options.country || 'all'}_${options.language}`;
+  const kids = Boolean(options.kidsMode);
+  const cacheKey = `cat_${options.category}_${options.page || '1'}_${options.sortBy}_${options.country || 'all'}_${options.language}_${kids ? 'k' : 's'}`;
   const cached = getCache(cacheKey);
   if (cached) return { ...cached, fromCache: true };
 
@@ -865,7 +1178,8 @@ export async function getCategoryNews(options, fetchImpl = fetch) {
 }
 
 export async function searchNews(options, fetchImpl = fetch) {
-  const cacheKey = `srch_${options.query.toLowerCase()}_${options.category}_${options.sortBy}_${options.page || '1'}`;
+  const kids = Boolean(options.kidsMode);
+  const cacheKey = `srch_${options.query.toLowerCase()}_${options.category}_${options.sortBy}_${options.page || '1'}_${kids ? 'k' : 's'}`;
   const cached = getCache(cacheKey);
   if (cached) return { ...cached, fromCache: true };
 
@@ -879,12 +1193,13 @@ export async function searchNews(options, fetchImpl = fetch) {
 export async function fetchWithFallback(options, fetchImpl = fetch) {
   const cfg = getProviderConfig();
   const providerErrors = [];
-  const activeProviders = cfg.priority.filter((name) => cfg.enabled[name] && cfg.keys[name]);
+  const activeProviders = cfg.priority.filter((name) => cfg.enabled[name]);
 
   if (activeProviders.length === 0) {
     return {
       ok: false,
-      error: 'No active news providers configured. Set NEWSDATA_API_KEY in Netlify Environment Variables.',
+      errorCode: 'NO_PROVIDER_CONFIGURED',
+      error: 'No active news providers configured.',
       providerErrors: []
     };
   }
@@ -895,6 +1210,10 @@ export async function fetchWithFallback(options, fetchImpl = fetch) {
 
     if (provider === 'newsdata') {
       response = await fetchFromNewsData(cfg.keys.newsdata, options, fetchImpl);
+    } else if (provider === 'currents') {
+      response = await fetchFromCurrents(cfg.keys.currents, options, fetchImpl);
+    } else if (provider === 'gdelt') {
+      response = await fetchFromGdelt(options, fetchImpl);
     } else if (provider === 'newsapi') {
       response = await fetchFromNewsAPI(cfg.keys.newsapi, options, fetchImpl);
     } else {
@@ -903,7 +1222,11 @@ export async function fetchWithFallback(options, fetchImpl = fetch) {
 
     if (response.ok) {
       let articles = deduplicateArticles(response.articles);
+      if (options.kidsMode) {
+        articles = filterKidsFriendlyArticles(articles);
+      }
       articles = sortArticles(articles, options.sortBy || 'publishedAt');
+
       return {
         ok: true,
         articles,
@@ -911,21 +1234,42 @@ export async function fetchWithFallback(options, fetchImpl = fetch) {
         totalResults: response.totalResults ?? articles.length,
         providerUsed: provider,
         fallbackTriggered: i > 0,
-        providerErrors
+        providerErrors,
+        diagnostics: {
+          providerUsed: provider,
+          requestedCategory: options.category || null,
+          httpStatus: response.httpStatus || 200,
+          totalResults: response.totalResults ?? articles.length,
+          returnedCount: articles.length,
+          languageFallbackUsed: Boolean(response.languageFallbackUsed),
+          errorCode: null
+        }
       };
     }
 
     providerErrors.push({
       provider,
       reason: response.error,
+      errorCode: response.errorCode || 'PROVIDER_UNAVAILABLE',
       statusCode: response.statusCode || null
     });
   }
 
+  const primaryErr = providerErrors[0] || {};
   return {
     ok: false,
-    error: 'All configured news providers are currently unavailable. Please try again shortly.',
-    providerErrors
+    error: primaryErr.reason || 'All configured news providers are currently unavailable.',
+    errorCode: primaryErr.errorCode || 'PROVIDER_UNAVAILABLE',
+    providerErrors,
+    diagnostics: {
+      providerUsed: null,
+      requestedCategory: options.category || null,
+      httpStatus: primaryErr.statusCode || 502,
+      totalResults: 0,
+      returnedCount: 0,
+      languageFallbackUsed: false,
+      errorCode: primaryErr.errorCode || 'PROVIDER_UNAVAILABLE'
+    }
   };
 }
 
@@ -938,8 +1282,12 @@ async function fetchFromNewsData(apiKey, options, fetchImpl) {
     ? CATEGORY_MAP[options.category].newsdata
     : null;
 
+  const language = options.language !== undefined
+    ? options.language
+    : (catConfig?.language || CONFIG.DEFAULT_LANGUAGE);
+
   const customParams = {
-    language: options.language || catConfig?.language || CONFIG.DEFAULT_LANGUAGE,
+    language,
     category: catConfig?.category || '',
     country: options.country || catConfig?.country || '',
     page: options.page || ''
@@ -950,7 +1298,22 @@ async function fetchFromNewsData(apiKey, options, fetchImpl) {
   if (catConfig?.q) qTerms.push(catConfig.q);
   if (qTerms.length > 0) customParams.q = qTerms.join(' AND ');
 
-  return fetchFromNewsDataRaw(apiKey, customParams, fetchImpl, options.category);
+  const firstRes = await fetchFromNewsDataRaw(apiKey, customParams, fetchImpl, options.category);
+
+  if (
+    firstRes.ok &&
+    firstRes.articles.length === 0 &&
+    customParams.language &&
+    customParams.category &&
+    !options.page
+  ) {
+    const retryRes = await fetchFromNewsDataRaw(apiKey, { ...customParams, language: '' }, fetchImpl, options.category);
+    if (retryRes.ok) {
+      return { ...retryRes, languageFallbackUsed: true };
+    }
+  }
+
+  return { ...firstRes, languageFallbackUsed: false };
 }
 
 async function fetchFromNewsDataRaw(apiKey, params, fetchImpl, fallbackCategory = '') {
@@ -973,37 +1336,54 @@ async function fetchFromNewsDataRaw(apiKey, params, fetchImpl, fallbackCategory 
     const data = await res.json().catch(() => null);
 
     if (res.status === 401 || res.status === 403) {
-      return { ok: false, statusCode: res.status, error: 'NewsData.io authentication failed.' };
+      console.error('[newsdata] auth_failed', { status: res.status, category: params.category || null });
+      return { ok: false, statusCode: res.status, errorCode: 'INVALID_API_KEY', error: 'NewsData.io API key is invalid or unauthorized.' };
     }
     if (res.status === 429) {
-      return { ok: false, statusCode: res.status, error: 'NewsData.io rate limit or daily credit quota exceeded.' };
+      console.error('[newsdata] quota_exhausted', { status: res.status, category: params.category || null });
+      return { ok: false, statusCode: res.status, errorCode: 'QUOTA_EXHAUSTED', error: 'NewsData.io daily credit quota or rate limit exceeded.' };
+    }
+    if (res.status === 422) {
+      const msg = data?.results?.message || 'NewsData.io rejected query parameters (HTTP 422).';
+      console.error('[newsdata] invalid_params', { status: res.status, category: params.category || null, msg });
+      return { ok: false, statusCode: res.status, errorCode: 'INVALID_PARAMETERS', error: msg };
     }
     if (!res.ok) {
-      return { ok: false, statusCode: res.status, error: `NewsData.io HTTP ${res.status} error.` };
+      const msg = data?.results?.message || `NewsData.io HTTP ${res.status} error.`;
+      console.error('[newsdata] provider_error', { status: res.status, category: params.category || null, msg });
+      return { ok: false, statusCode: res.status, errorCode: 'PROVIDER_UNAVAILABLE', error: msg };
     }
-    if (!data || data.status !== 'success') {
-      const msg = data?.results?.message || 'NewsData.io returned an error status.';
-      return { ok: false, statusCode: res.status, error: msg };
+    if (!data || data.status !== 'success' || !Array.isArray(data.results)) {
+      const msg = data?.results?.message || 'Malformed or error response from NewsData.io.';
+      console.error('[newsdata] malformed_response', { status: res.status, statusField: data?.status, msg });
+      return { ok: false, statusCode: res.status, errorCode: 'MALFORMED_RESPONSE', error: msg };
     }
 
-    const rawResults = Array.isArray(data.results) ? data.results : [];
-    const articles = rawResults
-      .map((item) => normalizeNewsDataArticle(item, fallbackCategory))
-      .filter(Boolean);
+    const articles = data.results.map((item) => normalizeNewsDataArticle(item, fallbackCategory)).filter(Boolean);
+    const totalResults = data.totalResults ?? data.total_results ?? articles.length;
 
     return {
       ok: true,
+      httpStatus: res.status,
       articles,
-      nextPage: data.nextPage || null,
-      totalResults: data.totalResults ?? articles.length
+      nextPage: data.nextPage || data.next_page || null,
+      totalResults
     };
   } catch (err) {
-    return { ok: false, error: `NewsData.io request failed: ${err.message}` };
+    const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+    console.error('[newsdata] network_failure', { category: params.category || null, message: err.message });
+    return {
+      ok: false,
+      statusCode: 504,
+      errorCode: 'NETWORK_FAILURE',
+      error: isTimeout ? 'NewsData.io request timed out.' : `Network failure contacting NewsData.io: ${err.message}`
+    };
   }
 }
 
 function normalizeNewsDataArticle(item, requestedCategory) {
-  if (!item || !item.title || !item.link) return null;
+  const articleUrl = item?.url || item?.link || '';
+  if (!item || !item.title || !articleUrl) return null;
 
   let author = '';
   if (Array.isArray(item.creator) && item.creator.length > 0) {
@@ -1017,23 +1397,220 @@ function normalizeNewsDataArticle(item, requestedCategory) {
     category = String(item.category[0]).toLowerCase();
   }
 
+  const rawImage = item.media?.image_url || item.image_url || '';
+  const rawPublisher = item.source?.name || item.source_name || item.source_id || extractDomain(articleUrl) || 'Unknown Source';
+  const rawPubDate = item.published_at || item.pubDate || '';
+  const rawId = item.id || item.article_id || articleUrl;
+
   return {
-    id: buildArticleId('newsdata', item.article_id || item.link),
+    id: buildArticleId('newsdata', rawId),
     headline: cleanText(item.title),
-    description: cleanText(item.description || ''),
-    imageUrl: validateImageUrl(item.image_url),
-    publisher: cleanText(item.source_name || item.source_id || 'Unknown Source'),
+    description: cleanText(item.description || item.meta_description || ''),
+    imageUrl: validateImageUrl(rawImage),
+    publisher: cleanText(rawPublisher),
     author: cleanText(author),
-    publishedAt: parseDateToIso(item.pubDate),
-    url: item.link,
+    publishedAt: parseDateToIso(rawPubDate),
+    url: articleUrl,
+    language: item.language || 'en',
+    country: Array.isArray(item.country) ? (item.country[0] || '') : (item.country || ''),
     category: category || 'general',
     provider: 'newsdata',
-    sourceId: item.source_id || ''
+    sourceId: item.source_id || item.source?.id || '',
+    aiEligible: !/theguardian\.com/i.test(articleUrl)
   };
 }
 
 /* ==========================================================================
-   PROVIDER 2: NEWSAPI.ORG (Optional Secondary Provider)
+   PROVIDER 2: CURRENTS API
+   ========================================================================== */
+
+export async function fetchFromCurrents(apiKey, options, fetchImpl = fetch) {
+  const catConfig = options.category && CATEGORY_MAP[options.category]
+    ? CATEGORY_MAP[options.category].currents
+    : null;
+
+  const isSearch = Boolean(options.isSearch || options.query || catConfig?.keywords);
+  const endpoint = isSearch ? CONFIG.CURRENTS_SEARCH_ENDPOINT : CONFIG.CURRENTS_LATEST_ENDPOINT;
+
+  const query = new URLSearchParams();
+  query.set('language', options.language || catConfig?.language || 'en');
+  if (catConfig?.category) query.set('category', catConfig.category);
+  if (options.country || catConfig?.country) query.set('country', (options.country || catConfig.country).toUpperCase());
+  const keywords = [options.query, catConfig?.keywords].filter(Boolean).join(' ');
+  if (keywords) query.set('keywords', keywords);
+
+  const pageNum = parseInt(options.page, 10);
+  if (!Number.isNaN(pageNum) && pageNum > 0) {
+    query.set('page_number', String(pageNum));
+  }
+
+  const url = `${endpoint}?${query.toString()}`;
+
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { 'Authorization': `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(CONFIG.REQUEST_TIMEOUT_MS)
+    });
+
+    const data = await res.json().catch(() => null);
+
+    if (res.status === 401 || res.status === 403) {
+      console.error('[currents] auth_failed', { status: res.status });
+      return { ok: false, statusCode: res.status, errorCode: 'INVALID_API_KEY', error: 'Currents API key is invalid or unauthorized.' };
+    }
+    if (res.status === 429) {
+      console.error('[currents] quota_exhausted', { status: res.status });
+      return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'Currents API daily quota exceeded.' };
+    }
+    if (!res.ok || !data || data.status !== 'ok' || !Array.isArray(data.news)) {
+      const msg = data?.message || `Currents API HTTP ${res.status} error.`;
+      console.error('[currents] provider_error', { status: res.status, msg });
+      return { ok: false, statusCode: res.status || 502, errorCode: 'PROVIDER_UNAVAILABLE', error: msg };
+    }
+
+    const articles = data.news.map((item) => normalizeCurrentsArticle(item, options.category)).filter(Boolean);
+    const currentPage = (!Number.isNaN(pageNum) && pageNum > 0) ? pageNum : 1;
+
+    return {
+      ok: true,
+      httpStatus: res.status,
+      articles,
+      nextPage: articles.length >= 20 ? String(currentPage + 1) : null,
+      totalResults: articles.length
+    };
+  } catch (err) {
+    const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+    console.error('[currents] network_failure', { message: err.message });
+    return {
+      ok: false,
+      statusCode: 504,
+      errorCode: 'NETWORK_FAILURE',
+      error: isTimeout ? 'Currents API request timed out.' : `Currents API request failed: ${err.message}`
+    };
+  }
+}
+
+function normalizeCurrentsArticle(item, requestedCategory) {
+  if (!item || !item.title || !item.url) return null;
+  const rawImg = (item.image && item.image !== 'None') ? item.image : '';
+  const domain = extractDomain(item.url);
+
+  return {
+    id: buildArticleId('currents', item.id || item.url),
+    headline: cleanText(item.title),
+    description: cleanText(item.description || ''),
+    imageUrl: validateImageUrl(rawImg),
+    publisher: cleanText(domain || item.author || 'Currents Wire'),
+    author: cleanText(item.author || ''),
+    publishedAt: parseDateToIso(item.published),
+    url: item.url,
+    language: item.language || 'en',
+    country: '',
+    category: requestedCategory || (Array.isArray(item.category) ? (item.category[0] || 'general') : 'general'),
+    provider: 'currents',
+    sourceId: domain,
+    aiEligible: false // Respect Currents attribution & licensing terms
+  };
+}
+
+/* ==========================================================================
+   PROVIDER 3: GDELT DOC 2.0 API (No API key required; article-discovery source)
+   ========================================================================== */
+
+export async function fetchFromGdelt(options, fetchImpl = fetch) {
+  const catConfig = options.category && CATEGORY_MAP[options.category]
+    ? CATEGORY_MAP[options.category].gdelt
+    : null;
+
+  const qTerms = [];
+  if (options.query) qTerms.push(`(${options.query})`);
+  if (catConfig?.query) qTerms.push(`(${catConfig.query})`);
+  if (qTerms.length === 0) qTerms.push('(world OR science OR technology)');
+  qTerms.push('sourcelang:english');
+
+  const query = new URLSearchParams({
+    query: qTerms.join(' '),
+    mode: 'ArticleList',
+    format: 'json',
+    sort: 'DateDesc',
+    timespan: '72h',
+    maxrecords: '20'
+  });
+
+  const url = `${CONFIG.GDELT_DOC_ENDPOINT}?${query.toString()}`;
+
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(CONFIG.REQUEST_TIMEOUT_MS)
+    });
+
+    if (res.status === 429) {
+      return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'GDELT rate limit reached.' };
+    }
+    if (!res.ok) {
+      return { ok: false, statusCode: res.status, errorCode: 'PROVIDER_UNAVAILABLE', error: `GDELT HTTP ${res.status} error.` };
+    }
+
+    const data = await res.json().catch(() => null);
+    if (!data || !Array.isArray(data.articles)) {
+      return { ok: false, statusCode: res.status, errorCode: 'MALFORMED_RESPONSE', error: 'Malformed response from GDELT DOC 2.0.' };
+    }
+
+    const articles = data.articles.map((item) => normalizeGdeltArticle(item, options.category)).filter(Boolean);
+    return {
+      ok: true,
+      httpStatus: res.status,
+      articles,
+      nextPage: null,
+      totalResults: articles.length
+    };
+  } catch (err) {
+    const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+    console.error('[gdelt] network_failure', { message: err.message });
+    return {
+      ok: false,
+      statusCode: 504,
+      errorCode: 'NETWORK_FAILURE',
+      error: isTimeout ? 'GDELT request timed out.' : `GDELT request failed: ${err.message}`
+    };
+  }
+}
+
+function normalizeGdeltArticle(item, requestedCategory) {
+  if (!item || !item.title || !item.url) return null;
+  const domain = cleanText(item.domain || extractDomain(item.url));
+  return {
+    id: buildArticleId('gdelt', item.url),
+    headline: cleanText(item.title),
+    description: '', // GDELT is an article-discovery source, not full article content
+    imageUrl: validateImageUrl(item.socialimage),
+    publisher: domain || 'Global Source',
+    author: '',
+    publishedAt: parseGdeltDate(item.seendate),
+    url: item.url,
+    language: item.language || 'en',
+    country: cleanText(item.sourcecountry || ''),
+    category: requestedCategory || 'world',
+    provider: 'gdelt',
+    sourceId: domain,
+    aiEligible: false // Discovery-only source
+  };
+}
+
+function parseGdeltDate(seenDate) {
+  if (!seenDate) return new Date().toISOString();
+  // Format: YYYYMMDDTHHMMSSZ
+  const m = String(seenDate).match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+  if (m) {
+    return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
+  }
+  return parseDateToIso(seenDate);
+}
+
+/* ==========================================================================
+   PROVIDER 4: NEWSAPI.ORG (Optional Licensed Secondary Provider)
    ========================================================================== */
 
 async function fetchFromNewsAPI(apiKey, options, fetchImpl) {
@@ -1046,9 +1623,7 @@ async function fetchFromNewsAPI(apiKey, options, fetchImpl) {
   query.set('pageSize', String(CONFIG.DEFAULT_PAGE_SIZE));
 
   const pageNum = parseInt(options.page, 10);
-  if (!Number.isNaN(pageNum) && pageNum > 0) {
-    query.set('page', String(pageNum));
-  }
+  if (!Number.isNaN(pageNum) && pageNum > 0) query.set('page', String(pageNum));
 
   let endpoint;
   if (useEverything) {
@@ -1057,7 +1632,6 @@ async function fetchFromNewsAPI(apiKey, options, fetchImpl) {
     if (options.query) qTerms.push(`(${options.query})`);
     if (catConfig?.q) qTerms.push(`(${catConfig.q})`);
     if (qTerms.length === 0) qTerms.push('news');
-
     query.set('q', qTerms.join(' AND '));
     query.set('language', options.language || 'en');
     query.set('sortBy', mapNewsApiSort(options.sortBy));
@@ -1067,54 +1641,40 @@ async function fetchFromNewsAPI(apiKey, options, fetchImpl) {
     const country = options.country || catConfig?.country || '';
     if (country) query.set('country', country);
     if (catConfig?.category) query.set('category', catConfig.category);
-    if (!country && !catConfig?.category && !options.query) {
-      query.set('language', options.language || 'en');
-    }
+    if (!country && !catConfig?.category && !options.query) query.set('language', options.language || 'en');
   }
 
-  const url = `${endpoint}?${query.toString()}`;
-
   try {
-    const res = await fetchImpl(url, {
+    const res = await fetchImpl(`${endpoint}?${query.toString()}`, {
       method: 'GET',
       headers: { 'X-Api-Key': apiKey },
       signal: AbortSignal.timeout(CONFIG.REQUEST_TIMEOUT_MS)
     });
 
     const data = await res.json().catch(() => null);
-
     if (res.status === 401 || res.status === 403 || res.status === 426) {
-      return { ok: false, statusCode: res.status, error: 'NewsAPI.org authentication or plan restriction.' };
+      return { ok: false, statusCode: res.status, errorCode: 'INVALID_API_KEY', error: 'NewsAPI.org authentication or plan restriction.' };
     }
     if (res.status === 429) {
-      return { ok: false, statusCode: res.status, error: 'NewsAPI.org rate limit or quota exceeded.' };
+      return { ok: false, statusCode: 429, errorCode: 'QUOTA_EXHAUSTED', error: 'NewsAPI.org rate limit or quota exceeded.' };
     }
     if (!res.ok || !data || data.status !== 'ok') {
-      return { ok: false, statusCode: res.status, error: data?.message || `NewsAPI.org HTTP ${res.status} error.` };
+      return { ok: false, statusCode: res.status, errorCode: 'PROVIDER_UNAVAILABLE', error: data?.message || `NewsAPI.org HTTP ${res.status} error.` };
     }
 
     const rawArticles = Array.isArray(data.articles) ? data.articles : [];
-    const articles = rawArticles
-      .map((item) => normalizeNewsAPIArticle(item, options.category))
-      .filter(Boolean);
-
+    const articles = rawArticles.map((item) => normalizeNewsAPIArticle(item, options.category)).filter(Boolean);
     const currentPage = (!Number.isNaN(pageNum) && pageNum > 0) ? pageNum : 1;
     const hasMore = (currentPage * CONFIG.DEFAULT_PAGE_SIZE) < (data.totalResults || 0);
 
-    return {
-      ok: true,
-      articles,
-      nextPage: hasMore ? String(currentPage + 1) : null,
-      totalResults: data.totalResults ?? articles.length
-    };
+    return { ok: true, httpStatus: res.status, articles, nextPage: hasMore ? String(currentPage + 1) : null, totalResults: data.totalResults ?? articles.length };
   } catch (err) {
-    return { ok: false, error: `NewsAPI.org request failed: ${err.message}` };
+    return { ok: false, statusCode: 504, errorCode: 'NETWORK_FAILURE', error: `NewsAPI.org request failed: ${err.message}` };
   }
 }
 
 function normalizeNewsAPIArticle(item, requestedCategory) {
   if (!item || !item.title || !item.url || item.title === '[Removed]') return null;
-
   return {
     id: buildArticleId('newsapi', item.url),
     headline: cleanText(item.title),
@@ -1124,9 +1684,12 @@ function normalizeNewsAPIArticle(item, requestedCategory) {
     author: cleanText(item.author || ''),
     publishedAt: parseDateToIso(item.publishedAt),
     url: item.url,
+    language: 'en',
+    country: '',
     category: requestedCategory || 'general',
     provider: 'newsapi',
-    sourceId: item.source?.id || ''
+    sourceId: item.source?.id || '',
+    aiEligible: !/theguardian\.com/i.test(item.url)
   };
 }
 
@@ -1166,6 +1729,23 @@ export function sortArticles(articles, sortBy) {
 
 function buildArticleId(provider, rawId) {
   return crypto.createHash('md5').update(`${provider}:${rawId}`).digest('hex').slice(0, 16);
+}
+
+function extractDomain(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./i, '');
+  } catch {
+    return '';
+  }
+}
+
+function decodeHtmlEntities(str) {
+  return String(str)
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
 }
 
 function parseDateToIso(dateStr) {
@@ -1221,7 +1801,7 @@ function getCache(key) {
 }
 
 function setCache(key, value, ttlMs) {
-  if (responseCache.size > 200) {
+  if (responseCache.size > 300) {
     const oldestKey = responseCache.keys().next().value;
     responseCache.delete(oldestKey);
   }
@@ -1256,5 +1836,6 @@ export function __clearCachesForTest() {
   responseCache.clear();
   rateLimitStore.clear();
   inFlightDigests.clear();
+  inFlightSummaries.clear();
   lastDigestRefreshByKey.clear();
 }
